@@ -90,7 +90,7 @@ class Population:
 
     def stack_tensors(self):
         """Stack all birds' weight tensors into 3D arrays for batch inference.
-        Call this once per generation after evolve() to enable batch_forward()."""
+        Call this once per generation after evolve() to enable forward_batch()."""
         if not self.individuals:
             return
         num_layers = len(self.individuals[0].tensors)
@@ -100,48 +100,27 @@ class Population:
             stacked = np.stack([bird.tensors[layer_idx] for bird in self.individuals])
             self.stacked_tensors.append(stacked)
 
-    def batch_forward(self, dx1, dy1, dx2, dy2, vel, alive_mask):
-        """Batched forward pass for all birds using einsum.
 
-        Args:
-            dx1: numpy array (num_birds,) - distance to first pipe
-            dy1: numpy array (num_birds,) - distance to first pipe's gap
-            dx2: numpy array (num_birds,) - distance to second pipe
-            dy2: numpy array (num_birds,) - distance to second pipe's gap
-            vel: numpy array (num_birds,) - bird velocity
-            alive_mask: numpy array (num_birds,) bool - which birds are alive
+def subset_tensors(stacked, idx):
+    """Restrict a stacked weight set to `idx` (bird indices, in compact order)."""
+    return [W[idx] for W in stacked]
 
-        Returns:
-            should_flap: numpy array (num_birds,) bool - which birds should flap
-        """
-        num_birds = len(self.individuals)
 
-        # Get indices of alive birds
-        alive_indices = np.where(alive_mask)[0]
-        if len(alive_indices) == 0:
-            return np.zeros(num_birds, dtype=bool)
+def forward_batch(stacked, dx1, dy1, dx2, dy2, vel):
+    """Batched forward pass over the birds still in play.
 
-        # Normalize inputs for alive birds only (both pipes visible)
-        x = np.column_stack([
-            (dx1[alive_indices] - 144) * INV_144,
-            dy1[alive_indices] * INV_200,
-            (dx2[alive_indices] - 144) * INV_144,
-            dy2[alive_indices] * INV_200,
-            vel[alive_indices] * INV_8
-        ])  # Shape: (n_alive, 5)
+    Every bird sits at the same x, so the horizontal distances dx1/dx2 are
+    scalars; dy1, dy2 and vel are (n,) arrays covering only the birds in
+    `stacked`. Returns (n,) bool - which of them should flap.
+    """
+    x = np.empty((dy1.shape[0], BirdNet.inputNodeNum))
+    x[:, 0] = (dx1 - 144) * INV_144   # Pipe 1: horizontal distance
+    x[:, 1] = dy1 * INV_200           # Pipe 1: vertical distance to gap
+    x[:, 2] = (dx2 - 144) * INV_144   # Pipe 2: horizontal distance
+    x[:, 3] = dy2 * INV_200           # Pipe 2: vertical distance to gap
+    x[:, 4] = vel * INV_8             # Bird velocity
 
-        # Forward pass through each layer using einsum
-        for layer_idx, stacked_W in enumerate(self.stacked_tensors):
-            # Get weights for alive birds only: (n_alive, out_dim, in_dim)
-            W = stacked_W[alive_indices]
-            # Batched matrix-vector multiply: einsum('nij,nj->ni', W, x)
-            x = sigmoid(np.einsum('nij,nj->ni', W, x))
+    for W in stacked:
+        x = sigmoid(np.einsum('nij,nj->ni', W, x))
 
-        # x is now (n_alive, 1) - squeeze to (n_alive,)
-        outputs = x.squeeze(-1) if x.ndim > 1 else x
-
-        # Build full result array
-        should_flap = np.zeros(num_birds, dtype=bool)
-        should_flap[alive_indices] = outputs > 0.5
-
-        return should_flap
+    return x[:, 0] > 0.5
