@@ -1,11 +1,11 @@
-from Genetics.birdnetclass import BirdNet, sigmoid_inplace, INV_144, INV_200, INV_8, rng
+from Genetics.birdnetclass import BirdNet, INV_144, INV_200, INV_8, rng
 import numpy as np
 
 # Below this many simulated birds a frame is dominated by NumPy's per-call
-# overhead rather than arithmetic, and float32 is a slight loss. Above it the
-# population axis is long enough for the narrower type to pay for itself
-# (~1.6x on the forward pass at 2000 birds).
-FLOAT32_MIN_INSTANCES = 500
+# overhead rather than arithmetic and the dtype makes no difference. Above it
+# float32 wins outright: float64 exp/tanh go through scalar libm on arm64
+# (~3.5x slower per element) and the arrays are half the size.
+FLOAT32_MIN_INSTANCES = 64
 
 
 def clone_weights(parent, child):
@@ -15,6 +15,37 @@ def clone_weights(parent, child):
     return child
 
 
+def fold_sigmoid_into_tanh(layers):
+    """Rewrite stacked sigmoid layers into an equivalent tanh net.
+
+    sigmoid(z) = 1/2 + tanh(z/2)/2, so a sigmoid hidden layer is a tanh layer
+    on half the pre-activation, and the 1/2 offset it feeds forward folds into
+    the next layer as a bias of half that layer's row sums. Applied through
+    every layer this gives, for weights W_i and hidden outputs t_i = tanh(z_i):
+
+        z_0 = (W_0 / 2) x
+        z_i = (W_i / 4) t_{i-1} + rowsum(W_i) / 4        hidden i > 0
+        z_L =  W_L      t_{L-1} + rowsum(W_L)            output (sign only)
+
+    The output keeps the sign of the original pre-activation, so the flap
+    decision is unchanged and saved models keep their behaviour. The bias is
+    carried as an extra fan-in column paired with a constant-1 row in the
+    previous activation buffer, so the forward pass is one einsum and one
+    tanh per layer - the sigmoid's four ufunc passes become one.
+
+    `layers` is the node-major (fan_out, fan_in, birds) stack; returns the
+    transformed stack, biased layers one column wider.
+    """
+    last = len(layers) - 1
+    folded = [layers[0] * 0.5]
+    for i in range(1, last + 1):
+        W = layers[i]
+        scale = 1.0 if i == last else 0.25
+        bias = W.sum(axis=1, keepdims=True) * scale
+        folded.append(np.concatenate([W * scale, bias], axis=1))
+    return folded
+
+
 class BatchNet:
     """Every bird's weights in one array, laid out for batched inference.
 
@@ -22,6 +53,10 @@ class BatchNet:
     contiguous axis and a layer reduces as a few full-length FMA passes, which
     fills the vector unit. Bird-major (birds, fan_out, fan_in) leaves a
     reduction only as long as the layer's fan-in, which cannot.
+
+    Layers are in the folded tanh form from fold_sigmoid_into_tanh(): every
+    layer after the first reads one extra input, a constant 1 kept as the last
+    row of the previous layer's buffer, which carries the folded bias.
     """
 
     def __init__(self, layers):
@@ -29,7 +64,11 @@ class BatchNet:
         self.n = layers[0].shape[2]
         self.dtype = layers[0].dtype
         self.inputs = np.empty((BirdNet.inputNodeNum, self.n), dtype=self.dtype)
-        self.buffers = [np.empty((W.shape[0], self.n), dtype=self.dtype) for W in layers]
+        # Hidden buffers get the constant-1 bias row; the output buffer doesn't.
+        self.buffers = [np.ones((W.shape[0] + 1, self.n), dtype=self.dtype) for W in layers[:-1]]
+        self.buffers.append(np.empty((layers[-1].shape[0], self.n), dtype=self.dtype))
+        # Activation views: everything but the bias row.
+        self.acts = [b[:W.shape[0]] for b, W in zip(self.buffers, layers)]
 
     def subset(self, idx):
         """Restrict to `idx` (bird indices, in compact order)."""
@@ -51,14 +90,14 @@ class BatchNet:
 
         last = len(self.layers) - 1
         for i, W in enumerate(self.layers):
-            out = self.buffers[i]
+            out = self.acts[i]
             np.einsum('ijn,jn->in', W, x, out=out)
-            x = out
             if i != last:
-                sigmoid_inplace(x)
+                np.tanh(out, out=out)
+            x = self.buffers[i]
 
-        # sigmoid is monotonic, so sigmoid(z) > 0.5 is exactly z > 0: the
-        # output layer never needs squashing.
+        # The folded output keeps the sign of the original sigmoid
+        # pre-activation, and sigmoid(z) > 0.5 is exactly z > 0.
         return x[0] > 0.0
 
 
@@ -159,4 +198,4 @@ class Population:
             if repeats > 1:
                 stacked = np.repeat(stacked, repeats, axis=0)
             layers.append(np.ascontiguousarray(stacked.transpose(1, 2, 0), dtype=dtype))
-        self.batch_net = BatchNet(layers)
+        self.batch_net = BatchNet(fold_sigmoid_into_tanh(layers))

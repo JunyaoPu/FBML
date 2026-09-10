@@ -55,4 +55,8 @@ Settings persist to `training_settings.json`.
 - When continuing training from a saved model, network structure is locked (inferred from weights)
 - Population initialization from model: bird 0 = exact copy, birds 1-N = mutated clones
 - Fitness = distance traveled (evaluated over multiple runs, aggregated by selected method)
+- All runs of all birds are simulated in one batched pass (`simulate_generation`); the population is split into whole-bird slices across `SIM_PROCESSES` processes, the main process flying and rendering slice 0
+- Under `min` fitness a bird's remaining runs are ended at its first death (its minimum is already known)
+- `BatchNet` runs the sigmoid net in an exactly equivalent tanh form (`fold_sigmoid_into_tanh`); `BirdNet` and saved weights stay sigmoid
+- The per-generation diagnostic log is built from death records of the batched sim, not a separate re-simulation
 - Window is resizable with dynamic scaling

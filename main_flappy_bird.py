@@ -2,11 +2,12 @@ import random
 import sys
 import os
 import time
+import multiprocessing
 import pygame
 from pygame.locals import *
 import numpy as np
 
-from Genetics.populationclass import Population
+from Genetics.populationclass import Population, BatchNet
 from Genetics.birdnetclass import BirdNet
 
 # Display settings
@@ -16,8 +17,22 @@ PIPEGAPSIZE = 130  # Vertical gap between upper and lower pipe
 PIPE_SPACING = 200  # Horizontal distance between pipe pairs
 BASEY = SCREENHEIGHT * 0.79
 
+# Pipe gaps: the gap's top edge is drawn uniformly from [GAP_Y_MIN, GAP_Y_MAX)
+# and the lower pipe starts PIPEGAPSIZE below it.
+GAP_Y_MIN = int(BASEY * 0.2)
+GAP_Y_MAX = GAP_Y_MIN + int(BASEY * 0.6 - PIPEGAPSIZE)
+PIPE_SPAWN_X = SCREENWIDTH + 10
+
 # Training settings
 RENDER_EVERY = 5
+LIVE_GRAPH_INTERVAL = 2.0  # seconds between live graph redraws
+# The training simulation is split across this many processes: the main
+# process simulates (and renders) the first slice of birds, a pool the rest.
+SIM_PROCESSES = max(1, os.cpu_count() // 2)
+
+# How an instance's run ended, recorded for the diagnostic log.
+CRASH_STOPPED, CRASH_CEILING, CRASH_FLOOR, CRASH_UPPER, CRASH_LOWER = range(5)
+CRASH_LABELS = ('STOPPED', 'CEILING', 'FLOOR', 'UPPER_PIPE', 'LOWER_PIPE')
 
 # Physics - tuned for proper flappy feel
 COLLISION_MARGIN = 3  # Shrink the bird's AABB by this much on every side
@@ -1113,6 +1128,7 @@ def train_game(screen, game_surface, font, font_large, model_name, settings=None
 
     # Set up live graph (rendered to pygame surface using Agg backend)
     live_graph_surface = None
+    last_graph_time = 0.0
     GRAPH_WIDTH = 700
     GRAPH_HEIGHT = 600  # Taller for better visibility
 
@@ -1208,9 +1224,15 @@ def train_game(screen, game_surface, font, font_large, model_name, settings=None
 
     def update_live_graph():
         """Update the live training graph, render to pygame surface."""
-        nonlocal live_graph_surface
-        if not live_plt or not training_log:
+        nonlocal live_graph_surface, last_graph_time
+        # Nothing shows it in headless mode, and a redraw costs ~0.6 s, so
+        # skip it there and rate-limit it otherwise.
+        if headless or not live_plt or not training_log:
             return
+        now = time.time()
+        if now - last_graph_time < LIVE_GRAPH_INTERVAL:
+            return
+        last_graph_time = now
 
         try:
             # Create figure sized for the graph panel
@@ -1333,27 +1355,14 @@ def train_game(screen, game_surface, font, font_large, model_name, settings=None
         diag_log.close()
         print(f"Diagnostic log saved to {diag_log_path}")
 
-    # Cache constants locally to avoid global lookups in hot loop
-    gravity = GRAVITY
-    max_fall = MAX_FALL_SPEED
-    flap_strength = FLAP_STRENGTH
-    pipe_speed = PIPE_SPEED
-    pipe_dist = abs(PIPE_SPEED)
-    player_mid_offset = PLAYER_WIDTH / 2
-    pipe_mid_offset = PIPE_WIDTH / 2
-    basey = BASEY
-    num_birds = len(birds)
-    num_instances = num_birds * runs_per_bird
-    # bird_y + PLAYER_HEIGHT >= basey - 1, rearranged onto bird_y
-    ground_limit = basey - 1 - PLAYER_HEIGHT
+    fitness_method = settings.get('fitness_method', 'min')
+    fitness_label = FITNESS_LABELS.get(fitness_method, fitness_method)
+    # Under min fitness a bird's score is settled by its first death, so its
+    # other runs need not be flown out.
+    stop_at_first_death = fitness_method == 'min'
 
-    # Birds never move horizontally, so every horizontal test (pipe overlap,
-    # scoring) is the same question for all of them - keep it scalar.
-    margin = COLLISION_MARGIN
+    num_birds = len(birds)
     bird_x = SCREENWIDTH * 0.2
-    player_left = bird_x + margin
-    player_right = bird_x + PLAYER_WIDTH - margin
-    player_mid = bird_x + player_mid_offset
 
     # Cache image references to avoid dict lookups in render loop
     bg_img = IMAGES['background']
@@ -1362,243 +1371,135 @@ def train_game(screen, game_surface, font, font_large, model_name, settings=None
     base_img = IMAGES['base']
     player_img = IMAGES['player'][1]
 
-    while True:  # Generation loop
-        gen_best_pipes = 0    # Best pipe count this generation
-        gen_best_raw = 0      # Best raw distance (single run) this generation
+    # Split the birds across processes. Slices are whole birds, so every run
+    # of a bird lands in the same slice. The main process flies slice 0 and
+    # renders it; the pool flies the rest.
+    processes = min(SIM_PROCESSES, num_birds)
+    bounds = np.linspace(0, num_birds, processes + 1, dtype=int)
+    slices = list(zip(bounds[:-1], bounds[1:]))
+    pool = None
+    if processes > 1:
+        os.environ['PYGAME_HIDE_SUPPORT_PROMPT'] = '1'
+        pool = multiprocessing.get_context('spawn').Pool(
+            processes - 1, initializer=_init_sim_worker,
+            initargs=(PLAYER_WIDTH, PLAYER_HEIGHT, PIPE_WIDTH, PIPE_HEIGHT))
+    main_slice_instances = int(slices[0][1] - slices[0][0]) * runs_per_bird
+    slice_label = f' (slice 1/{processes})' if processes > 1 else ''
 
-        # Every run is simulated in the same pass. Runs differ only in their
-        # gap heights - the pipes advance identically in all of them - so one
-        # instance array covers the lot and NumPy's per-call overhead is paid
-        # once per frame rather than once per frame per run. Instance index is
-        # bird_idx * runs_per_bird + run_idx.
-        net = population.batch_net
-        dtype = net.dtype
-        active_net = net
+    basex = 0
+    baseShift = IMAGES['base'].get_width() - SCREENWIDTH
+    render_counter = 0
+    headless_update_counter = 0
+    headless_last_time = 0.0
 
-        live_ids = np.arange(num_instances)      # compact slot -> instance index
-        run_of_slot = live_ids % runs_per_bird   # compact slot -> run index
-        bird_y = np.full(num_instances, SCREENHEIGHT / 2.0, dtype=dtype)
-        bird_vel = np.zeros(num_instances, dtype=dtype)
-        alive = np.ones(num_instances, dtype=bool)
-        num_alive = num_instances
+    def on_frame(pipes, bird_y, alive, run_of_slot, score, num_alive):
+        """Events, rendering and headless status for the main slice, once a
+        frame. Returns True when the user asked to save and exit."""
+        nonlocal basex, render_counter, headless_update_counter, headless_last_time
+        render_counter -= 1
+        headless_update_counter += 1
 
-        # Frame scratch, reallocated only when the field compacts. Reusing it
-        # keeps the hot loop free of per-frame temporaries.
-        dy1 = np.empty(num_instances, dtype=dtype)
-        dy2 = np.empty(num_instances, dtype=dtype)
-        dead = np.empty(num_instances, dtype=bool)
-        scratch = np.empty(num_instances, dtype=bool)
-        scratch2 = np.empty(num_instances, dtype=bool)
-
-        basex = 0
-        baseShift = IMAGES['base'].get_width() - SCREENWIDTH
-
-        pipes = []
-        for offset in (0, PIPE_SPACING):
-            _, gaps = draw_gaps(runs_per_bird, dtype)
-            pipes.append(make_pipe(SCREENWIDTH + 200 + offset, gaps, run_of_slot))
-
-        score = 0
-        render_counter = 0  # Decrementing counter (faster than modulo)
-        frame_count = 0
-        # Indexed by instance, written once when that instance dies: every
-        # living bird gains the same distance each frame, so its total is fixed
-        # by the frame it died on.
-        run_distances = np.zeros(num_instances)
-        run_scores = np.zeros(num_instances, dtype=np.int32)
-        headless_update_counter = 0  # For periodic status in headless mode
-        headless_last_time = time.time() if headless else 0
-
-        # Game loop for this generation
-        while True:
-            render_counter -= 1
-            headless_update_counter += 1
-            save_and_exit = False
-
-            # In headless mode, use pump() and only check events every 1000 frames
-            if headless:
-                if headless_update_counter % 1000 == 0:
-                    pygame.event.pump()  # Prevents OS from thinking app is frozen
-                    for event in pygame.event.get():
-                        if event.type == QUIT:
-                            pygame.quit()
-                            sys.exit()
-                        if event.type == KEYDOWN and event.key == K_ESCAPE:
-                            save_and_exit = True
-            else:
+        # In headless mode, use pump() and only check events every 1000 frames
+        if headless:
+            if headless_update_counter % 1000 == 0:
+                pygame.event.pump()  # Prevents OS from thinking app is frozen
                 for event in pygame.event.get():
                     if event.type == QUIT:
                         pygame.quit()
                         sys.exit()
                     if event.type == KEYDOWN and event.key == K_ESCAPE:
-                        save_and_exit = True
+                        return True
+        else:
+            for event in pygame.event.get():
+                if event.type == QUIT:
+                    pygame.quit()
+                    sys.exit()
+                if event.type == KEYDOWN and event.key == K_ESCAPE:
+                    return True
 
-            if save_and_exit:
-                save_and_generate_graphs()
-                return STATE_MENU
+        # Render every N frames (physics runs every frame regardless)
+        if not headless and render_counter <= 0:
+            render_counter = render_skip  # Reset counter
+            basex = -((-basex + 20) % baseShift)
+            game_surface.blit(bg_img, (0, 0))
 
-            frame_count += 1
-
-            # Batched AI decisions - both pipes visible (5 inputs).
-            # Horizontal distance is identical for every bird, so it stays a
-            # scalar; the vertical ones land straight in reused buffers.
-            pipe1 = pipes[0]
-            dx1 = (pipe1['x'] + 20) - (bird_x + 12)
-            np.subtract(bird_y, pipe1['gap'], out=dy1)
-
-            # Second pipe (if exists, else extrapolate from first)
-            if len(pipes) > 1:
-                pipe2 = pipes[1]
-                dx2 = (pipe2['x'] + 20) - (bird_x + 12)
-                np.subtract(bird_y, pipe2['gap'], out=dy2)
-            else:
-                dx2 = dx1 + PIPE_SPACING
-                np.subtract(bird_y, pipe1['gap'], out=dy2)
-
-            # (bird_y + 12) - (gap_y - 50)
-            dy1 += 62.0
-            dy2 += 62.0
-
-            should_flap = active_net.forward(dx1, dy1, dx2, dy2, bird_vel)
-            # Apply flaps (only for birds above y=0)
-            np.greater(bird_y, 0, out=scratch)
-            should_flap &= scratch
-            np.copyto(bird_vel, flap_strength, where=should_flap)
-
-            # Vectorized physics update (using cached locals). Dead slots are
-            # carried along until the next compaction; nothing reads them.
-            bird_vel += gravity
-            np.minimum(bird_vel, max_fall, out=bird_vel)
-            bird_y += bird_vel
-
-            # Move pipes
+            # One run is drawn; the rest are simulated alongside it.
             for pipe in pipes:
-                pipe['x'] += pipe_speed
+                gap_y = float(pipe['gap_run'][0])
+                game_surface.blit(pipe_upper_img, (pipe['x'], gap_y - PIPEGAPSIZE - PIPE_HEIGHT))
+                game_surface.blit(pipe_lower_img, (pipe['x'], gap_y))
 
-            if pipes[-1]['x'] < SCREENWIDTH - PIPE_SPACING:
-                spawn_x, gaps = draw_gaps(runs_per_bird, dtype)
-                pipes.append(make_pipe(spawn_x, gaps, run_of_slot))
+            game_surface.blit(base_img, (basex, BASEY))
 
-            if pipes[0]['x'] < -PIPE_WIDTH:
-                pipes.pop(0)
+            # Draw the alive birds belonging to the displayed run.
+            # tolist() hands pygame plain floats; it rejects numpy scalars
+            for y in bird_y[(run_of_slot == 0) & alive].tolist():
+                game_surface.blit(player_img, (bird_x, y))
 
-            # Scoring: all birds share an x, so clearing a pipe is one global
-            # event rather than a per-bird test.
-            for pipe in pipes:
-                pipe_mid = pipe['x'] + pipe_mid_offset
-                if pipe_mid <= player_mid < pipe_mid + 4:
-                    score += 1
-                    break
+            showScore(game_surface, score)
 
-            # Ground/ceiling collision (single numpy operation for all birds)
-            np.greater_equal(bird_y, ground_limit, out=dead)
-            np.less(bird_y, 0, out=scratch)
-            dead |= scratch
+            # Stats
+            draw_text(game_surface, f'Gen: {generation}  Runs: {runs_per_bird} in parallel', 5, 5, font, (255, 255, 255))
+            draw_text(game_surface, f'Alive: {num_alive}/{main_slice_instances}{slice_label}', 5, 25, font, (255, 255, 255))
+            draw_text(game_surface, f'Best Pipes: {best_pipes_ever} | Raw: {best_raw_ever:.0f}', 5, 50, font, (255, 255, 255))
+            draw_text(game_surface, f'Best {fitness_label}: {best_fitness_ever:.0f}', 5, 70, font, (255, 200, 100))
+            draw_text(game_surface, 'ESC: Save & Exit', 5, SCREENHEIGHT - 20, font, (255, 255, 0))
 
-            # Pipe collision. The horizontal half of the AABB test is the same
-            # for every bird, so it is one scalar check per pipe; the vertical
-            # half was rearranged into bands on bird_y when the pipe spawned,
-            # leaving four comparisons and no temporaries.
-            for pipe in pipes:
-                pipe_x = pipe['x']
-                if player_right >= pipe_x and player_left <= pipe_x + PIPE_WIDTH:
-                    np.greater_equal(bird_y, pipe['up_lo'], out=scratch)
-                    np.less_equal(bird_y, pipe['up_hi'], out=scratch2)
-                    scratch &= scratch2
-                    dead |= scratch
-                    np.greater_equal(bird_y, pipe['lo_lo'], out=scratch)
-                    np.less_equal(bird_y, pipe['lo_hi'], out=scratch2)
-                    scratch &= scratch2
-                    dead |= scratch
+            # Blit game to left side, graph to right side
+            screen.fill((30, 30, 30))  # Dark background for graph area
+            screen.blit(game_surface, (0, 0))
+            if live_graph_surface:
+                screen.blit(live_graph_surface, (SCREENWIDTH, 0))
+            pygame.display.update()
+            clock.tick(60)
 
-            np.logical_and(dead, alive, out=scratch)
-            if scratch.any():
-                dead_ids = live_ids[scratch]
-                np.logical_not(dead, out=scratch2)
-                alive &= scratch2
-                run_distances[dead_ids] = frame_count * pipe_dist
-                run_scores[dead_ids] = score
-                num_alive -= dead_ids.shape[0]
+        # Headless mode: periodic status updates every ~5000 frames
+        if headless and headless_update_counter >= 5000:
+            now = time.time()
+            fps = 5000 / (now - headless_last_time) if (now - headless_last_time) > 0 else 0
+            headless_last_time = now
+            headless_update_counter = 0
+            print(f"\rGen {generation} | Pipes: {score} | Alive: {num_alive}/{main_slice_instances}{slice_label} | {fps:.0f} FPS", end="")
+            pygame.display.flip()  # Minimal update to keep pygame happy
+        return False
 
-                # Check if all dead
-                if num_alive == 0:
-                    gen_best_pipes = score
-                    gen_best_raw = np.max(run_distances)
-                    break
+    while True:  # Generation loop
+        render_counter = 0
+        headless_update_counter = 0
+        headless_last_time = time.time()
 
-                # Compact once the field has halved, so the per-frame cost
-                # tracks the survivors rather than the starting population.
-                num_slots = alive.shape[0]
-                if num_alive * 2 <= num_slots and num_slots > 16:
-                    keep = np.flatnonzero(alive)
-                    live_ids = live_ids[keep]
-                    run_of_slot = run_of_slot[keep]
-                    bird_y = bird_y[keep]
-                    bird_vel = bird_vel[keep]
-                    alive = np.ones(num_alive, dtype=bool)
-                    active_net = net.subset(live_ids)
-                    dy1 = np.empty(num_alive, dtype=dtype)
-                    dy2 = np.empty(num_alive, dtype=dtype)
-                    dead = np.empty(num_alive, dtype=bool)
-                    scratch = np.empty(num_alive, dtype=bool)
-                    scratch2 = np.empty(num_alive, dtype=bool)
-                    pipes = [make_pipe(p['x'], p['gap_run'], run_of_slot) for p in pipes]
+        # Every slice draws its pipes from the same seed, so all processes
+        # fly the same course this generation.
+        net = population.batch_net
+        gap_seed = random.getrandbits(63)
+        jobs = [pool.apply_async(_simulate_slice,
+                                 (slice_layers(net, start * runs_per_bird, stop * runs_per_bird),
+                                  stop - start, runs_per_bird, gap_seed, stop_at_first_death))
+                for start, stop in slices[1:]]
+        start, stop = slices[0]
+        main_net = net if processes == 1 else BatchNet(slice_layers(net, 0, stop * runs_per_bird))
+        main_result = simulate_generation(main_net, stop - start, runs_per_bird, gap_seed,
+                                          stop_at_first_death, on_frame)
+        if main_result is None:
+            if pool is not None:
+                pool.terminate()
+            save_and_generate_graphs()
+            return STATE_MENU
+        results = [main_result] + [job.get() for job in jobs]
 
-            # Render every N frames (physics runs every frame regardless)
-            if not headless and render_counter <= 0:
-                render_counter = render_skip  # Reset counter
-                basex = -((-basex + 20) % baseShift)
-                game_surface.blit(bg_img, (0, 0))
+        # Slices are contiguous bird ranges, so concatenating keeps
+        # instance = bird_idx * runs_per_bird + run_idx across the population.
+        merged = {key: np.concatenate([r[key] for r in results])
+                  for key in ('distances', 'scores', 'death_y', 'death_vel', 'death_kind', 'death_pipes')}
+        merged['gap_log'] = max((r['gap_log'] for r in results), key=len)
+        gen_best_pipes = max(r['score'] for r in results)  # Best pipe count this generation
+        gen_best_raw = float(np.max(merged['distances']))   # Best raw distance (single run) this generation
 
-                # One run is drawn; the rest are simulated alongside it.
-                for pipe in pipes:
-                    gap_y = float(pipe['gap_run'][0])
-                    game_surface.blit(pipe_upper_img, (pipe['x'], gap_y - PIPEGAPSIZE - PIPE_HEIGHT))
-                    game_surface.blit(pipe_lower_img, (pipe['x'], gap_y))
-
-                game_surface.blit(base_img, (basex, BASEY))
-
-                # Draw the alive birds belonging to the displayed run
-                np.equal(run_of_slot, 0, out=scratch)
-                scratch &= alive
-                # tolist() hands pygame plain floats; it rejects numpy scalars
-                for y in bird_y[scratch].tolist():
-                    game_surface.blit(player_img, (bird_x, y))
-
-                showScore(game_surface, score)
-
-                # Stats
-                fitness_label = FITNESS_LABELS.get(settings.get('fitness_method', 'min'), 'Min')
-                draw_text(game_surface, f'Gen: {generation}  Runs: {runs_per_bird} in parallel', 5, 5, font, (255, 255, 255))
-                draw_text(game_surface, f'Alive: {num_alive}/{num_instances}', 5, 25, font, (255, 255, 255))
-                draw_text(game_surface, f'Best Pipes: {best_pipes_ever} | Raw: {best_raw_ever:.0f}', 5, 50, font, (255, 255, 255))
-                draw_text(game_surface, f'Best {fitness_label}: {best_fitness_ever:.0f}', 5, 70, font, (255, 200, 100))
-                draw_text(game_surface, 'ESC: Save & Exit', 5, SCREENHEIGHT - 20, font, (255, 255, 0))
-
-                # Blit game to left side, graph to right side
-                screen.fill((30, 30, 30))  # Dark background for graph area
-                screen.blit(game_surface, (0, 0))
-                if live_graph_surface:
-                    screen.blit(live_graph_surface, (SCREENWIDTH, 0))
-                pygame.display.update()
-                clock.tick(60)
-
-            # Headless mode: periodic status updates every ~5000 frames
-            if headless and headless_update_counter >= 5000:
-                now = time.time()
-                fps = 5000 / (now - headless_last_time) if (now - headless_last_time) > 0 else 0
-                headless_last_time = now
-                headless_update_counter = 0
-                print(f"\rGen {generation} | Pipes: {score} | Alive: {num_alive}/{num_instances} | {fps:.0f} FPS", end="")
-                pygame.display.flip()  # Minimal update to keep pygame happy
-
-        # instance = bird_idx * runs_per_bird + run_idx, so the flat per-instance
-        # arrays reshape straight into (bird, run).
-        distances_array = run_distances.reshape(num_birds, runs_per_bird)
-        cumulative_scores = run_scores.reshape(num_birds, runs_per_bird).sum(axis=1)
+        # The flat per-instance arrays reshape straight into (bird, run).
+        distances_array = merged['distances'].reshape(num_birds, runs_per_bird)
+        cumulative_scores = merged['scores'].reshape(num_birds, runs_per_bird).sum(axis=1)
 
         # After all runs: calculate fitness based on method (vectorized for Mac Silicon)
-        fitness_method = settings.get('fitness_method', 'min')
 
         if fitness_method == 'avg':
             fitness_values = np.mean(distances_array, axis=1)
@@ -1634,6 +1535,11 @@ def train_game(screen, game_surface, font, font_large, model_name, settings=None
         winner_min_run = float(np.min(distances_array[0]))
         winner_max_run = float(np.max(distances_array[0]))
 
+        # Failure analysis of the best bird's actual training runs
+        write_best_bird_diagnostic(best_bird_runs(merged, int(sorted_indices[0]), runs_per_bird),
+                                   generation, diag_log, gen_best_fitness, fitness_label,
+                                   winner_min_run, winner_max_run)
+
         # Pipes for the best fitness bird this generation
         best_fitness_bird_pipes = cumulative_scores[0] // runs_per_bird
 
@@ -1663,7 +1569,6 @@ def train_game(screen, game_surface, font, font_large, model_name, settings=None
         # Update live graph
         update_live_graph()
 
-        fitness_label = FITNESS_LABELS.get(fitness_method, fitness_method)
         # Clear line if headless (run progress uses \r), then print gen summary
         if headless:
             print("\r" + " " * 80 + "\r", end="")  # Clear the run progress line
@@ -1671,10 +1576,6 @@ def train_game(screen, game_surface, font, font_large, model_name, settings=None
 
         # Evolve population and re-stack tensors for batch inference
         population.evolve()
-
-        # Run diagnostic on best bird (slot 0 after evolve)
-        run_best_bird_diagnostic(population.individuals[0], runs_per_bird, generation, diag_log,
-                                  gen_best_fitness, fitness_label, winner_min_run, winner_max_run)
 
         population.stack_tensors(repeats=runs_per_bird)
         generation += 1
@@ -1689,15 +1590,15 @@ def train_game(screen, game_surface, font, font_large, model_name, settings=None
             print("=" * 40 + "\n")
 
 
-def draw_gaps(num_runs, dtype):
-    """One pipe's spawn x, plus its gap height in each run.
+def draw_gaps(gap_rng, num_runs, dtype):
+    """One pipe's spawn x, plus its lower-pipe y in each run.
 
     Pipes advance identically in every run, so only the gap varies between
-    them; getRandomPipe stays the single source of both the spawn x and the
-    gap distribution.
+    them. Drawing from a seeded generator lets every process simulating a
+    slice of the population meet the same pipes.
     """
-    drawn = [getRandomPipe() for _ in range(num_runs)]
-    return drawn[0][0]['x'], np.array([d[1]['y'] for d in drawn], dtype=dtype)
+    gaps = gap_rng.integers(GAP_Y_MIN, GAP_Y_MAX, num_runs) + PIPEGAPSIZE
+    return PIPE_SPAWN_X, gaps.astype(dtype)
 
 
 def make_pipe(x, gap_run, run_of_slot):
@@ -1723,14 +1624,248 @@ def make_pipe(x, gap_run, run_of_slot):
 
 def getRandomPipe():
     """Returns a randomly generated pipe."""
-    gapY = random.randrange(0, int(BASEY * 0.6 - PIPEGAPSIZE))
-    gapY += int(BASEY * 0.2)
-    pipeHeight = IMAGES['pipe'][0].get_height()
-    pipeX = SCREENWIDTH + 10
+    gapY = random.randrange(GAP_Y_MIN, GAP_Y_MAX)
     return [
-        {'x': pipeX, 'y': gapY - pipeHeight},
-        {'x': pipeX, 'y': gapY + PIPEGAPSIZE},
+        {'x': PIPE_SPAWN_X, 'y': gapY - PIPE_HEIGHT},
+        {'x': PIPE_SPAWN_X, 'y': gapY + PIPEGAPSIZE},
     ]
+
+
+def classify_deaths(yd, slots, pipes, ground_limit, player_left, player_right):
+    """Crash kind for the slots that died this frame, from their final y."""
+    kind = np.full(yd.shape[0], CRASH_STOPPED, dtype=np.int8)
+    for pipe in pipes:
+        pipe_x = pipe['x']
+        if player_right >= pipe_x and player_left <= pipe_x + PIPE_WIDTH:
+            kind[(yd >= np.take(pipe['up_lo'], slots)) & (yd <= np.take(pipe['up_hi'], slots))] = CRASH_UPPER
+            kind[(yd >= np.take(pipe['lo_lo'], slots)) & (yd <= np.take(pipe['lo_hi'], slots))] = CRASH_LOWER
+    kind[yd >= ground_limit] = CRASH_FLOOR
+    kind[yd < 0] = CRASH_CEILING
+    return kind
+
+
+def simulate_generation(net, num_birds, runs_per_bird, gap_seed, stop_at_first_death, on_frame=None):
+    """Fly every instance in `net` until all are dead; return per-instance results.
+
+    Instance index is bird_idx * runs_per_bird + run_idx. Runs differ only in
+    their gap heights - the pipes advance identically in all of them - so one
+    instance array covers the lot and NumPy's per-call overhead is paid once
+    per frame rather than once per frame per run.
+
+    With `stop_at_first_death` a bird's remaining runs end the moment its
+    first run dies. That is exact for min fitness: every other run of the
+    bird is still alive, hence longer, so the minimum is already known.
+
+    `on_frame`, if given, is called every frame with the live state and may
+    return True to abort, in which case None is returned.
+    """
+    gravity = GRAVITY
+    max_fall = MAX_FALL_SPEED
+    flap_strength = FLAP_STRENGTH
+    pipe_speed = PIPE_SPEED
+    pipe_dist = abs(PIPE_SPEED)
+    pipe_mid_offset = PIPE_WIDTH / 2
+    # bird_y + PLAYER_HEIGHT >= BASEY - 1, rearranged onto bird_y
+    ground_limit = BASEY - 1 - PLAYER_HEIGHT
+
+    # Birds never move horizontally, so every horizontal test (pipe overlap,
+    # scoring) is the same question for all of them - keep it scalar.
+    margin = COLLISION_MARGIN
+    bird_x = SCREENWIDTH * 0.2
+    player_left = bird_x + margin
+    player_right = bird_x + PLAYER_WIDTH - margin
+    player_mid = bird_x + PLAYER_WIDTH / 2
+
+    dtype = net.dtype
+    num_instances = net.n
+    active_net = net
+    gap_rng = np.random.default_rng(gap_seed)
+
+    live_ids = np.arange(num_instances)      # compact slot -> instance index
+    run_of_slot = live_ids % runs_per_bird   # compact slot -> run index
+    bird_of_slot = live_ids // runs_per_bird
+    bird_y = np.full(num_instances, SCREENHEIGHT / 2.0, dtype=dtype)
+    bird_vel = np.zeros(num_instances, dtype=dtype)
+    alive = np.ones(num_instances, dtype=bool)
+    num_alive = num_instances
+    bird_done = np.zeros(num_birds, dtype=bool)
+
+    # Frame scratch, reallocated only when the field compacts. Reusing it
+    # keeps the hot loop free of per-frame temporaries.
+    dy1 = np.empty(num_instances, dtype=dtype)
+    dy2 = np.empty(num_instances, dtype=dtype)
+    dead = np.empty(num_instances, dtype=bool)
+    scratch = np.empty(num_instances, dtype=bool)
+    scratch2 = np.empty(num_instances, dtype=bool)
+
+    pipes = []
+    gap_log = []  # lower-pipe y per run, in spawn order
+    for offset in (0, PIPE_SPACING):
+        _, gaps = draw_gaps(gap_rng, runs_per_bird, dtype)
+        gap_log.append(gaps)
+        pipes.append(make_pipe(SCREENWIDTH + 200 + offset, gaps, run_of_slot))
+
+    score = 0
+    frame_count = 0
+    # Indexed by instance, written once when that instance dies: every
+    # living bird gains the same distance each frame, so its total is fixed
+    # by the frame it died on.
+    run_distances = np.zeros(num_instances)
+    run_scores = np.zeros(num_instances, dtype=np.int32)
+    death_y = np.zeros(num_instances, dtype=np.float32)
+    death_vel = np.zeros(num_instances, dtype=np.float32)
+    death_kind = np.zeros(num_instances, dtype=np.int8)
+    death_pipes = np.zeros(num_instances, dtype=np.int32)  # pipes spawned by then
+
+    while True:
+        if on_frame is not None and on_frame(pipes, bird_y, alive, run_of_slot, score, num_alive):
+            return None
+
+        frame_count += 1
+
+        # Batched AI decisions - both pipes visible (5 inputs).
+        # Horizontal distance is identical for every bird, so it stays a
+        # scalar; the vertical ones land straight in reused buffers.
+        pipe1 = pipes[0]
+        dx1 = (pipe1['x'] + 20) - (bird_x + 12)
+        np.subtract(bird_y, pipe1['gap'], out=dy1)
+
+        # Second pipe (if exists, else extrapolate from first)
+        if len(pipes) > 1:
+            pipe2 = pipes[1]
+            dx2 = (pipe2['x'] + 20) - (bird_x + 12)
+            np.subtract(bird_y, pipe2['gap'], out=dy2)
+        else:
+            dx2 = dx1 + PIPE_SPACING
+            np.subtract(bird_y, pipe1['gap'], out=dy2)
+
+        # (bird_y + 12) - (gap_y - 50)
+        dy1 += 62.0
+        dy2 += 62.0
+
+        should_flap = active_net.forward(dx1, dy1, dx2, dy2, bird_vel)
+        # Apply flaps (only for birds above y=0)
+        np.greater(bird_y, 0, out=scratch)
+        should_flap &= scratch
+        np.copyto(bird_vel, flap_strength, where=should_flap)
+
+        # Vectorized physics update. Dead slots are carried along until the
+        # next compaction; nothing reads them.
+        bird_vel += gravity
+        np.minimum(bird_vel, max_fall, out=bird_vel)
+        bird_y += bird_vel
+
+        # Move pipes
+        for pipe in pipes:
+            pipe['x'] += pipe_speed
+
+        if pipes[-1]['x'] < SCREENWIDTH - PIPE_SPACING:
+            spawn_x, gaps = draw_gaps(gap_rng, runs_per_bird, dtype)
+            gap_log.append(gaps)
+            pipes.append(make_pipe(spawn_x, gaps, run_of_slot))
+
+        if pipes[0]['x'] < -PIPE_WIDTH:
+            pipes.pop(0)
+
+        # Scoring: all birds share an x, so clearing a pipe is one global
+        # event rather than a per-bird test.
+        for pipe in pipes:
+            pipe_mid = pipe['x'] + pipe_mid_offset
+            if pipe_mid <= player_mid < pipe_mid + 4:
+                score += 1
+                break
+
+        # Ground/ceiling collision (single numpy operation for all birds)
+        np.greater_equal(bird_y, ground_limit, out=dead)
+        np.less(bird_y, 0, out=scratch)
+        dead |= scratch
+
+        # Pipe collision. The horizontal half of the AABB test is the same
+        # for every bird, so it is one scalar check per pipe; the vertical
+        # half was rearranged into bands on bird_y when the pipe spawned,
+        # leaving four comparisons and no temporaries.
+        for pipe in pipes:
+            pipe_x = pipe['x']
+            if player_right >= pipe_x and player_left <= pipe_x + PIPE_WIDTH:
+                np.greater_equal(bird_y, pipe['up_lo'], out=scratch)
+                np.less_equal(bird_y, pipe['up_hi'], out=scratch2)
+                scratch &= scratch2
+                dead |= scratch
+                np.greater_equal(bird_y, pipe['lo_lo'], out=scratch)
+                np.less_equal(bird_y, pipe['lo_hi'], out=scratch2)
+                scratch &= scratch2
+                dead |= scratch
+
+        np.logical_and(dead, alive, out=scratch)
+        if scratch.any():
+            if stop_at_first_death:
+                # Every other run of a bird that just died is longer than the
+                # one that killed it, so its minimum is settled: end them too.
+                bird_done[bird_of_slot[scratch]] = True
+                np.take(bird_done, bird_of_slot, out=scratch2)
+                scratch2 &= alive
+                scratch |= scratch2
+            dead_slots = np.flatnonzero(scratch)
+            dead_ids = live_ids[dead_slots]
+            np.logical_not(scratch, out=scratch2)
+            alive &= scratch2
+            run_distances[dead_ids] = frame_count * pipe_dist
+            run_scores[dead_ids] = score
+            death_pipes[dead_ids] = len(gap_log)
+            yd = bird_y[dead_slots]
+            death_y[dead_ids] = yd
+            death_vel[dead_ids] = bird_vel[dead_slots]
+            death_kind[dead_ids] = classify_deaths(yd, dead_slots, pipes, ground_limit, player_left, player_right)
+            num_alive -= dead_slots.shape[0]
+
+            if num_alive == 0:
+                break
+
+            # Compact once the field has halved, so the per-frame cost
+            # tracks the survivors rather than the starting population.
+            num_slots = alive.shape[0]
+            if num_alive * 2 <= num_slots and num_slots > 16:
+                keep = np.flatnonzero(alive)
+                live_ids = live_ids[keep]
+                run_of_slot = run_of_slot[keep]
+                bird_of_slot = bird_of_slot[keep]
+                bird_y = bird_y[keep]
+                bird_vel = bird_vel[keep]
+                alive = np.ones(num_alive, dtype=bool)
+                active_net = net.subset(live_ids)
+                dy1 = np.empty(num_alive, dtype=dtype)
+                dy2 = np.empty(num_alive, dtype=dtype)
+                dead = np.empty(num_alive, dtype=bool)
+                scratch = np.empty(num_alive, dtype=bool)
+                scratch2 = np.empty(num_alive, dtype=bool)
+                pipes = [make_pipe(p['x'], p['gap_run'], run_of_slot) for p in pipes]
+
+    return {
+        'distances': run_distances,
+        'scores': run_scores,
+        'score': score,
+        'death_y': death_y,
+        'death_vel': death_vel,
+        'death_kind': death_kind,
+        'death_pipes': death_pipes,
+        'gap_log': np.stack(gap_log),
+    }
+
+
+def _init_sim_worker(player_w, player_h, pipe_w, pipe_h):
+    """Pool initializer: workers never load sprites, so hand them the geometry."""
+    global PLAYER_WIDTH, PLAYER_HEIGHT, PIPE_WIDTH, PIPE_HEIGHT
+    PLAYER_WIDTH, PLAYER_HEIGHT, PIPE_WIDTH, PIPE_HEIGHT = player_w, player_h, pipe_w, pipe_h
+
+
+def _simulate_slice(layers, num_birds, runs_per_bird, gap_seed, stop_at_first_death):
+    """Pool task: simulate one slice of the population."""
+    return simulate_generation(BatchNet(layers), num_birds, runs_per_bird, gap_seed, stop_at_first_death)
+
+
+def slice_layers(net, start, stop):
+    """Contiguous copies of instances [start, stop) of every layer."""
+    return [np.ascontiguousarray(W[:, :, start:stop]) for W in net.layers]
 
 
 def showScore(surface, score):
@@ -1776,30 +1911,6 @@ def classify_gap(gap_y):
     return 'MID'
 
 
-def check_crash_type(bird_y, bird_x, upperPipes, lowerPipes):
-    """Returns crash type string or None if no crash."""
-    if bird_y < 0:
-        return 'CEILING'
-    if bird_y + PLAYER_HEIGHT >= BASEY - 1:
-        return 'FLOOR'
-
-    # Check pipe collisions using same logic as checkCrash
-    margin = COLLISION_MARGIN
-    player_rect = pygame.Rect(bird_x + margin, bird_y + margin,
-                               PLAYER_WIDTH - 2 * margin, PLAYER_HEIGHT - 2 * margin)
-
-    for uPipe, lPipe in zip(upperPipes, lowerPipes):
-        uRect = pygame.Rect(uPipe['x'], uPipe['y'], PIPE_WIDTH, PIPE_HEIGHT)
-        lRect = pygame.Rect(lPipe['x'], lPipe['y'], PIPE_WIDTH, PIPE_HEIGHT)
-
-        if player_rect.colliderect(uRect):
-            return 'UPPER_PIPE'
-        if player_rect.colliderect(lRect):
-            return 'LOWER_PIPE'
-
-    return None
-
-
 def calc_difficulty(gap_history):
     """Calculate difficulty score based on gap transitions.
     Higher score = harder (more/larger gap jumps).
@@ -1810,103 +1921,30 @@ def calc_difficulty(gap_history):
     return sum(deltas) / len(deltas)
 
 
-def run_diagnostic_solo(bird):
-    """Run single bird through a test, return failure analysis."""
-    # Initialize game state (no rendering)
-    newPipe1 = getRandomPipe()
-    newPipe2 = getRandomPipe()
-    newPipe2[0]['x'] += PIPE_SPACING
-    newPipe2[1]['x'] += PIPE_SPACING
-    upperPipes = [newPipe1[0], newPipe2[0]]
-    lowerPipes = [newPipe1[1], newPipe2[1]]
-
-    all_gaps = []  # Track ALL gap Y positions encountered
-    gap_history = []  # Track gap Y positions of pipes passed
-
-    bird_x = int(SCREENWIDTH * 0.2)
-    bird_y = int((SCREENHEIGHT - PLAYER_HEIGHT) / 2)
-    bird_vel = 0
-    score = 0
-
-    # Record initial gaps
-    all_gaps.append(lowerPipes[0]['y'])
-    all_gaps.append(lowerPipes[1]['y'])
-
-    while True:
-        # Physics
-        if bird_vel < MAX_FALL_SPEED:
-            bird_vel += GRAVITY
-        bird_y += bird_vel
-
-        # Move pipes
-        for uPipe, lPipe in zip(upperPipes, lowerPipes):
-            uPipe['x'] += PIPE_SPEED
-            lPipe['x'] += PIPE_SPEED
-
-        # Add new pipe when needed
-        if upperPipes[-1]['x'] < SCREENWIDTH - PIPE_SPACING:
-            newPipe = getRandomPipe()
-            upperPipes.append(newPipe[0])
-            lowerPipes.append(newPipe[1])
-            all_gaps.append(newPipe[1]['y'])  # Record new gap
-
-        # Remove old pipes
-        if upperPipes[0]['x'] < -PIPE_WIDTH:
-            upperPipes.pop(0)
-            lowerPipes.pop(0)
-
-        # Check scoring and record gap heights
-        playerMidPos = bird_x + PLAYER_WIDTH / 2
-        for i, pipe in enumerate(upperPipes):
-            pipeMidPos = pipe['x'] + PIPE_WIDTH / 2
-            if pipeMidPos <= playerMidPos < pipeMidPos - PIPE_SPEED:
-                score += 1
-                # Record the gap Y position (top of lower pipe)
-                gap_history.append(lowerPipes[i]['y'])
-
-        # Check crash
-        crash_type = check_crash_type(bird_y, bird_x, upperPipes, lowerPipes)
-        if crash_type:
-            return {
-                'score': score,
-                'gap_history': gap_history[-5:] if gap_history else [],
-                'crash_type': crash_type,
-                'bird_y': bird_y,
-                'bird_vel': bird_vel,
-                'difficulty': calc_difficulty(all_gaps)
-            }
-
-        # AI decision (5-input)
-        pipe1_x = upperPipes[0]['x']
-        pipe1_gap_y = lowerPipes[0]['y']
-        dx1 = (pipe1_x + PIPE_WIDTH // 2) - (bird_x + PLAYER_WIDTH // 2)
-        dy1 = (bird_y + PLAYER_HEIGHT // 2) - (pipe1_gap_y - PIPEGAPSIZE // 2)
-
-        if len(upperPipes) > 1:
-            pipe2_x = upperPipes[1]['x']
-            pipe2_gap_y = lowerPipes[1]['y']
-        else:
-            pipe2_x = pipe1_x + PIPE_SPACING
-            pipe2_gap_y = pipe1_gap_y
-
-        dx2 = (pipe2_x + PIPE_WIDTH // 2) - (bird_x + PLAYER_WIDTH // 2)
-        dy2 = (bird_y + PLAYER_HEIGHT // 2) - (pipe2_gap_y - PIPEGAPSIZE // 2)
-
-        bird.set_input(dx1, dy1, dx2, dy2, bird_vel)
-        if bird.fly_up():
-            bird_vel = FLAP_STRENGTH
+def best_bird_runs(results, bird_idx, runs_per_bird):
+    """Per-run failure records for one bird, from a generation's sim results."""
+    gap_log = results['gap_log']
+    runs = []
+    for run_idx in range(runs_per_bird):
+        inst = bird_idx * runs_per_bird + run_idx
+        score = int(results['scores'][inst])
+        seen = gap_log[:results['death_pipes'][inst], run_idx]
+        runs.append({
+            'score': score,
+            'gap_history': [int(g) for g in gap_log[max(0, score - 5):score, run_idx]],
+            'crash_type': CRASH_LABELS[results['death_kind'][inst]],
+            'bird_y': float(results['death_y'][inst]),
+            'bird_vel': float(results['death_vel'][inst]),
+            'difficulty': calc_difficulty(seen.tolist()),
+        })
+    return runs
 
 
-def run_best_bird_diagnostic(bird, runs_per_bird, generation, log_file,
-                              fitness_value, fitness_label, train_min, train_max):
-    """Run best bird N times, log worst 3 runs and best run with difficulty."""
-    results = []
-    for _ in range(runs_per_bird):
-        result = run_diagnostic_solo(bird)
-        results.append(result)
-
+def write_best_bird_diagnostic(runs, generation, log_file,
+                               fitness_value, fitness_label, train_min, train_max):
+    """Log the best bird's worst 3 runs and best run with difficulty."""
     # Sort by score (ascending) to get worst runs first
-    results.sort(key=lambda r: r['score'])
+    results = sorted(runs, key=lambda r: r['score'])
 
     # Convert training min/max to pipes
     train_min_pipes = train_min / PIPE_SPACING
