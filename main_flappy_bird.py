@@ -32,6 +32,7 @@ STATE_TRAIN_SETTINGS = 'train_settings'
 STATE_PLAY = 'play'
 STATE_RUN_MODEL = 'run_model'
 STATE_TRAIN = 'train'
+STATE_SCREENSAVER = 'screensaver'
 
 # Default training settings
 DEFAULT_SETTINGS = {
@@ -207,7 +208,7 @@ def draw_text(surface, text, x, y, font, color=(255, 255, 255), center=False):
 
 def main_menu(screen, game_surface, font, font_large):
     """Main menu screen."""
-    options = ['PLAY GAME', 'RUN MODEL', 'TRAIN', 'EXIT']
+    options = ['PLAY GAME', 'RUN MODEL', 'TRAIN', 'SCREENSAVER', 'EXIT']
     selected = 0
     clock = pygame.time.Clock()
 
@@ -228,6 +229,8 @@ def main_menu(screen, game_surface, font, font_large):
                         return STATE_MODEL_SELECT, 'run'
                     elif options[selected] == 'TRAIN':
                         return STATE_MODEL_SELECT, 'train'
+                    elif options[selected] == 'SCREENSAVER':
+                        return STATE_SCREENSAVER, None
                     elif options[selected] == 'EXIT':
                         pygame.quit()
                         sys.exit()
@@ -748,8 +751,195 @@ def play_game(screen, game_surface, font):
         draw_text(game_surface, 'ESC: Menu', 5, 5, font, (255, 255, 255))
 
         screen.blit(scale_to_screen(game_surface, screen), (0, 0))
-        pygame.display.update()
-        clock.tick(60)
+        pygame.display.flip()
+        clock.tick_busy_loop(60)
+
+
+def screensaver_mode(screen, font):
+    """Screensaver mode - wide screen view of AI bird playing forever."""
+    load_random_sprites()
+
+    # Calculate game dimensions to match display aspect ratio
+    display_w, display_h = pygame.display.get_desktop_sizes()[0]
+    aspect_ratio = display_w / display_h
+    RENDER_SCALE = 2
+    WIDE_HEIGHT = SCREENHEIGHT * RENDER_SCALE
+    WIDE_WIDTH = int(WIDE_HEIGHT * aspect_ratio)
+
+    # Go fullscreen at render resolution; SDL upscales on the GPU with vsync
+    screen = pygame.display.set_mode(
+        (WIDE_WIDTH, WIDE_HEIGHT), pygame.FULLSCREEN | pygame.SCALED, vsync=1
+    )
+
+    # Create game surface
+    wide_surface = pygame.Surface((WIDE_WIDTH, WIDE_HEIGHT)).convert()
+
+    # Pre-scale all sprites for high-res rendering (with convert for speed)
+    bg_img_hr = pygame.transform.smoothscale(IMAGES['background'],
+        (IMAGES['background'].get_width() * RENDER_SCALE, IMAGES['background'].get_height() * RENDER_SCALE)).convert()
+    base_img_hr = pygame.transform.smoothscale(IMAGES['base'],
+        (IMAGES['base'].get_width() * RENDER_SCALE, IMAGES['base'].get_height() * RENDER_SCALE)).convert()
+    pipe_upper_hr = pygame.transform.smoothscale(IMAGES['pipe'][0],
+        (IMAGES['pipe'][0].get_width() * RENDER_SCALE, IMAGES['pipe'][0].get_height() * RENDER_SCALE)).convert_alpha()
+    pipe_lower_hr = pygame.transform.smoothscale(IMAGES['pipe'][1],
+        (IMAGES['pipe'][1].get_width() * RENDER_SCALE, IMAGES['pipe'][1].get_height() * RENDER_SCALE)).convert_alpha()
+    player_img_hr = pygame.transform.smoothscale(IMAGES['player'][1],
+        (IMAGES['player'][1].get_width() * RENDER_SCALE, IMAGES['player'][1].get_height() * RENDER_SCALE)).convert_alpha()
+
+    # Pre-render tiled background (static, never changes)
+    bg_width_hr = bg_img_hr.get_width()
+    tiled_bg = pygame.Surface((WIDE_WIDTH, WIDE_HEIGHT)).convert()
+    for x in range(0, WIDE_WIDTH, bg_width_hr):
+        tiled_bg.blit(bg_img_hr, (x, 0))
+
+    # Slow down game speed for relaxing screensaver effect (0.5 = half speed)
+    SPEED_FACTOR = 0.4
+
+    # Try to load 45kGOLD model, fall back to first available or random
+    models = get_saved_models()
+    model_name = None
+    for m in models:
+        if '45k' in m.lower() or 'gold' in m.lower():
+            model_name = m
+            break
+    if not model_name and models:
+        model_name = models[0]
+
+    if model_name:
+        bird = load_model(model_name)
+    else:
+        bird = BirdNet()
+
+    # Bird position (20% from left of wide screen) - in original coordinates
+    bird.x = (WIDE_WIDTH * 0.2) / RENDER_SCALE
+    bird.y = SCREENHEIGHT / 2
+    bird.birdVelY = 0
+
+    # Base scrolling (in original coordinates)
+    base_width = IMAGES['base'].get_width()
+    basex = 0
+
+    # Scaled constants
+    BASEY_HR = BASEY * RENDER_SCALE
+    PIPE_WIDTH_HR = PIPE_WIDTH * RENDER_SCALE
+    PLAYER_WIDTH_HR = PLAYER_WIDTH * RENDER_SCALE
+
+    # Initialize pipes across the wide screen (in original coordinates)
+    upperPipes = []
+    lowerPipes = []
+    # Calculate width in original coordinates
+    GAME_WIDTH = WIDE_WIDTH // RENDER_SCALE
+    # Calculate how many pipes we need based on screen width
+    num_initial_pipes = (GAME_WIDTH // PIPE_SPACING) + 3
+    # Start first pipe just ahead of the bird so pipes are visible immediately
+    pipe_start_x = int(bird.x) + 100
+    for i in range(num_initial_pipes):
+        newPipe = getRandomPipe()
+        upperPipes.append({'x': pipe_start_x + i * PIPE_SPACING, 'y': newPipe[0]['y']})
+        lowerPipes.append({'x': pipe_start_x + i * PIPE_SPACING, 'y': newPipe[1]['y']})
+
+    score = 0
+    clock = pygame.time.Clock()
+
+    while True:
+        for event in pygame.event.get():
+            if event.type == QUIT:
+                pygame.quit()
+                sys.exit()
+            if event.type == KEYDOWN:
+                if event.key == K_ESCAPE:
+                    # Restore windowed mode before returning
+                    pygame.display.set_mode((SCREENWIDTH * 2, SCREENHEIGHT * 2), pygame.RESIZABLE)
+                    return STATE_MENU
+            if event.type == MOUSEBUTTONDOWN:
+                # Restore windowed mode before returning
+                pygame.display.set_mode((SCREENWIDTH * 2, SCREENHEIGHT * 2), pygame.RESIZABLE)
+                return STATE_MENU
+
+        # AI decision - both pipes visible
+        # Find first pipe ahead of bird
+        pipe_idx = 0
+        for i, pipe in enumerate(upperPipes):
+            if pipe['x'] + PIPE_WIDTH > bird.x:
+                pipe_idx = i
+                break
+
+        pipe1_x = upperPipes[pipe_idx]['x']
+        pipe1_gap_y = lowerPipes[pipe_idx]['y']
+        dx1 = (pipe1_x + 20) - (bird.x + 12)
+        dy1 = (bird.y + 12) - (pipe1_gap_y - 50)
+
+        if pipe_idx + 1 < len(upperPipes):
+            pipe2_x = upperPipes[pipe_idx + 1]['x']
+            pipe2_gap_y = lowerPipes[pipe_idx + 1]['y']
+        else:
+            pipe2_x = pipe1_x + PIPE_SPACING
+            pipe2_gap_y = pipe1_gap_y
+
+        dx2 = (pipe2_x + 20) - (bird.x + 12)
+        dy2 = (bird.y + 12) - (pipe2_gap_y - 50)
+
+        bird.set_input(dx1, dy1, dx2, dy2, bird.birdVelY)
+        if bird.fly_up() and bird.y > 0:
+            bird.birdVelY = FLAP_STRENGTH * SPEED_FACTOR
+
+        # Physics (scaled for slow-mo screensaver effect)
+        if bird.birdVelY < MAX_FALL_SPEED * SPEED_FACTOR:
+            bird.birdVelY += GRAVITY * SPEED_FACTOR
+        bird.y += bird.birdVelY
+
+        # Move pipes (scaled for slow-mo)
+        for uPipe, lPipe in zip(upperPipes, lowerPipes):
+            uPipe['x'] += PIPE_SPEED * SPEED_FACTOR
+            lPipe['x'] += PIPE_SPEED * SPEED_FACTOR
+
+        # Add new pipes on the right (spawn earlier for wide screen)
+        if upperPipes[-1]['x'] < GAME_WIDTH:
+            newPipe = getRandomPipe()
+            new_x = upperPipes[-1]['x'] + PIPE_SPACING
+            upperPipes.append({'x': new_x, 'y': newPipe[0]['y']})
+            lowerPipes.append({'x': new_x, 'y': newPipe[1]['y']})
+
+        # Remove pipes that have gone off the left side
+        while upperPipes and upperPipes[0]['x'] < -PIPE_WIDTH:
+            upperPipes.pop(0)
+            lowerPipes.pop(0)
+
+        # Score
+        playerMidPos = bird.x + PLAYER_WIDTH / 2
+        for pipe in upperPipes:
+            pipeMidPos = pipe['x'] + PIPE_WIDTH / 2
+            if pipeMidPos <= playerMidPos < pipeMidPos + 4:
+                score += 1
+
+        # Crash detection - reset bird if crashed (screensaver never ends)
+        crash = checkCrash({'x': bird.x, 'y': bird.y, 'index': 0}, upperPipes, lowerPipes)
+        if crash[0]:
+            # Reset bird position instead of exiting
+            bird.y = SCREENHEIGHT / 2
+            bird.birdVelY = 0
+
+        # Draw pre-rendered tiled background
+        wide_surface.blit(tiled_bg, (0, 0))
+
+        # Draw pipes (scale coordinates to high-res)
+        for uPipe, lPipe in zip(upperPipes, lowerPipes):
+            wide_surface.blit(pipe_upper_hr, (int(uPipe['x'] * RENDER_SCALE), int(uPipe['y'] * RENDER_SCALE)))
+            wide_surface.blit(pipe_lower_hr, (int(lPipe['x'] * RENDER_SCALE), int(lPipe['y'] * RENDER_SCALE)))
+
+        # Draw base (tiled, high-res) - scroll speed also scaled
+        basex = -((-basex + 4 * SPEED_FACTOR) % base_width)
+        base_width_hr = base_img_hr.get_width()
+        for x in range(int(basex * RENDER_SCALE), WIDE_WIDTH, base_width_hr):
+            wide_surface.blit(base_img_hr, (x, BASEY_HR))
+
+        # Draw bird (scale coordinates to high-res)
+        wide_surface.blit(player_img_hr, (int(bird.x * RENDER_SCALE), int(bird.y * RENDER_SCALE)))
+
+        # Blit at render resolution; SDL scales to the display on the GPU
+        screen.blit(wide_surface, (0, 0))
+        pygame.display.flip()
+        clock.tick_busy_loop(60)  # More precise timing than tick()
 
 
 def run_model_game(screen, game_surface, font, model_name):
@@ -1719,8 +1909,8 @@ def getHitmask(image):
 def main():
     pygame.init()
 
-    # Resizable window, starts at 2x size, with double buffering
-    screen = pygame.display.set_mode((SCREENWIDTH * 2, SCREENHEIGHT * 2), pygame.RESIZABLE | pygame.DOUBLEBUF)
+    # Resizable window, starts at 2x size; SCALED lets SDL upscale on the GPU with vsync
+    screen = pygame.display.set_mode((SCREENWIDTH * 2, SCREENHEIGHT * 2), pygame.RESIZABLE | pygame.SCALED, vsync=1)
     # Fixed-size render surface (game logic always uses this resolution)
     game_surface = pygame.Surface((SCREENWIDTH, SCREENHEIGHT))
     pygame.display.set_caption('Flappy Bird ML')
@@ -1775,6 +1965,10 @@ def main():
         elif state == STATE_RUN_MODEL:
             state = run_model_game(screen, game_surface, font, model_name)
             model_name = None
+            load_random_sprites()
+
+        elif state == STATE_SCREENSAVER:
+            state = screensaver_mode(screen, font)
             load_random_sprites()
 
         elif state == STATE_TRAIN:
