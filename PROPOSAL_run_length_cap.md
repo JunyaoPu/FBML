@@ -1,6 +1,7 @@
 # Proposal: capping run length ("popcorn" cutoff)
 
-Status: **proposed, not implemented.** Written alongside the compaction work
+Status: **superseded.** A fixed, configurable cap was built instead (`max_pipes`);
+the death-rate cutoff below was not. Written alongside the compaction work
 (see "Relationship to the compaction fix" below), which is already in.
 
 ## The problem

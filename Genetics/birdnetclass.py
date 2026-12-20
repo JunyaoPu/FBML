@@ -36,6 +36,10 @@ class BirdNet:
 
         self.tensors = []
 
+        # Whether this net was trained to switch to the next pipe as soon as it
+        # clears one (see pipe_view). Models saved before that rule are False.
+        self.looks_ahead = True
+
         # Fitness
         self.distance = 0
         self.score = 0

@@ -6,7 +6,6 @@ requires-python = ">=3.8"
 dependencies = [
     "pygame",
     "numpy",
-    "networkx",
     "matplotlib",
 ]
 

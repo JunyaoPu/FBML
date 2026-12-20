@@ -10,6 +10,7 @@ FBML (Flappy Bird Machine Learning) uses genetic algorithms and neural networks 
 
 ```bash
 uv run python main_flappy_bird.py
+uv run python -m unittest discover tests   # headless, a few seconds
 ```
 
 ## Architecture
@@ -20,21 +21,25 @@ Central game file containing pygame loop, menu system, and training logic. Key g
 - `STATE_MENU` → `STATE_MODEL_SELECT` → `STATE_RUN_MODEL`
 - `STATE_MENU` → `STATE_PLAY` (human play)
 
-Game constants: FPS=600 (training), screen=288x512, pipe gap=100px.
+Game constants: screen=288x512, pipe gap=130px.
+
+PLAY, RUN MODEL and SCREENSAVER share one scalar implementation of the physics (`move_bird`, `move_pipes`, `has_crashed`, ...). `simulate_generation` is the batched version for training; `tests/` checks that the two agree.
 
 ### Genetics/birdnetclass.py
 Neural network (BirdNet) for bird decisions:
-- **Input**: 3 nodes (dx to pipe, dy to gap center, velocity) normalized to [-1, 1]
+- **Input**: 5 nodes (dx and dy for each of the next two pipes, velocity) normalized to roughly [-1, 1]
+- `looks_ahead`: whether the net switches to the next pipe as soon as it clears one (see `pipe_view`). Stored in the `.npz`; models without it were trained under the older rule and keep it
 - **Hidden**: Configurable layers, default [4]
 - **Output**: 1 node with sigmoid, flap if > 0.5
-- Weights initialized in [-1, 1]
+- Xavier uniform weight initialization, no bias weights
 
 ### Genetics/populationclass.py
 Population management and evolution:
 - **Selection**: Top N% survive as parents (configurable parent_fraction)
 - **Breeding**: Clone parents into children with weighted selection (better parents more likely)
 - **Mutation**: Gaussian noise on 10% of weights, rate scales by parent rank (0.5x for best, 1.5x for worst)
-- **Elitism**: Best-ever bird preserved unmutated in slot 0
+- **Elitism**: Parents survive unmutated; the best-ever bird replaces the last child when it isn't already the current best
+- `rank(fitness)` is the only place fitness is credited to birds; call it before `evolve()`
 
 ### Training Settings (configurable in-game)
 - Population size (default 50)
@@ -42,12 +47,16 @@ Population management and evolution:
 - Parent fraction (default 30%)
 - Network structure (default [4])
 - Runs per bird (default 3) - multi-run evaluation for fitness
+- Max pipes (default 5000) - a run ends here, so a bird that never dies can't stall training
 - Fitness method: avg, min, geo (geometric mean), harm (harmonic mean)
 
 Settings persist to `training_settings.json`.
 
 ### Model Storage
 - Models saved as `.npz` (weights) + `.json` (settings) in `models/`
+- Each new best is autosaved as `autosave_MMDD_HHMMSS`, removed once the user saves or declines on exit
+- On exit the finalists are re-flown on fresh courses (`retest`) and the winner is the one saved
+- Files in older formats (3-input nets, raw weight dumps) are hidden from the menus
 - Training outputs (CSV logs, PNG graphs) in `outputs/YYYY-MM-DD/`
 
 ## Key Implementation Details

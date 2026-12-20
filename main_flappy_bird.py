@@ -22,13 +22,18 @@ BASEY = SCREENHEIGHT * 0.79
 GAP_Y_MIN = int(BASEY * 0.2)
 GAP_Y_MAX = GAP_Y_MIN + int(BASEY * 0.6 - PIPEGAPSIZE)
 PIPE_SPAWN_X = SCREENWIDTH + 10
+BIRD_X = SCREENWIDTH * 0.2
 
 # Training settings
-RENDER_EVERY = 5
 LIVE_GRAPH_INTERVAL = 2.0  # seconds between live graph redraws
 # The training simulation is split across this many processes: the main
 # process simulates (and renders) the first slice of birds, a pool the rest.
 SIM_PROCESSES = max(1, os.cpu_count() // 2)
+# Before saving, the finalists are re-flown on this many fresh courses so the
+# model kept is the best bird rather than the luckiest one.
+RETEST_FINALISTS = 10
+RETEST_RUNS = 50
+RETEST_MAX_PIPES = 1000
 
 # How an instance's run ended, recorded for the diagnostic log.
 CRASH_STOPPED, CRASH_CEILING, CRASH_FLOOR, CRASH_UPPER, CRASH_LOWER = range(5)
@@ -40,6 +45,9 @@ GRAVITY = 0.5
 FLAP_STRENGTH = -8
 MAX_FALL_SPEED = 8
 PIPE_SPEED = -3
+
+# The network's dy is (bird_y + 12) - (gap - 50), with gap the lower pipe's y.
+DY_OFFSET = 62.0
 
 # Game states
 STATE_MENU = 'menu'
@@ -60,6 +68,7 @@ DEFAULT_SETTINGS = {
     'fitness_method': 'min',  # How to combine runs: 'avg', 'min', 'geo', 'harm'
     'render_skip': 5,  # Render every N frames (physics runs every frame)
     'headless': False,  # Disable rendering for maximum speed
+    'max_pipes': 5000,  # A run ends here, so a bird that never dies can't stall training
 }
 
 FITNESS_METHODS = ['avg', 'min', 'geo', 'harm']
@@ -90,7 +99,7 @@ def save_training_settings(settings):
         json.dump(settings, f, indent=2)
 
 # Assets
-IMAGES, SOUNDS, HITMASKS = {}, {}, {}
+IMAGES = {}
 address_assets = 'assets/sprites/'
 models_dir = 'models/'
 
@@ -99,10 +108,6 @@ PLAYER_WIDTH = 0
 PLAYER_HEIGHT = 0
 PIPE_WIDTH = 0
 PIPE_HEIGHT = 0
-
-# Persistent Rect objects for collision detection (avoids allocation in hot loop)
-_player_rect = None
-_pipe_rects = None
 
 # Ensure models directory exists
 os.makedirs(models_dir, exist_ok=True)
@@ -133,21 +138,36 @@ def scale_to_screen(surface, screen):
     return _scale_cache['surface']
 
 
+def model_path(name):
+    return os.path.join(models_dir, f"{name}.npz")
+
+
+def is_playable(name):
+    """Whether a saved file is a layer-tensor model with today's network inputs."""
+    with np.load(model_path(name)) as data:
+        return 'arr_0' in data.files and data['arr_0'].shape[1] == BirdNet.inputNodeNum
+
+
 def get_saved_models():
-    """Return list of saved model files, sorted by modification time (newest first)."""
-    if not os.path.exists(models_dir):
-        return []
+    """Names of the playable saved models (newest first), and how many files were
+    left out for using an older network format."""
     files = [f for f in os.listdir(models_dir) if f.endswith('.npz')]
     # Sort by modification time, newest first
     files.sort(key=lambda f: os.path.getmtime(os.path.join(models_dir, f)), reverse=True)
-    return [f[:-4] for f in files]
+    names = [f[:-4] for f in files]
+    playable = [name for name in names if is_playable(name)]
+    return playable, len(names) - len(playable)
 
 
 def save_model(bird, name, settings=None):
     """Save a bird's weights to file, optionally with training settings."""
     import json
-    filepath = os.path.join(models_dir, f"{name}.npz")
-    np.savez(filepath, *bird.tensors)
+    filepath = model_path(name)
+    # Write then rename, so a crash mid-save can't leave a truncated model.
+    partial = filepath + '.partial'
+    with open(partial, 'wb') as f:
+        np.savez(f, *bird.tensors, looks_ahead=bird.looks_ahead)
+    os.replace(partial, filepath)
     print(f"Model saved to {filepath}")
 
     # Save companion settings file if provided
@@ -170,9 +190,10 @@ def load_model_settings(name):
 
 def load_model(name):
     """Load weights into a new BirdNet, inferring structure from saved tensors."""
-    filepath = os.path.join(models_dir, f"{name}.npz")
-    data = np.load(filepath)
-    tensors = [data[f'arr_{i}'] for i in range(len(data.files))]
+    with np.load(model_path(name)) as data:
+        looks_ahead = 'looks_ahead' in data.files and bool(data['looks_ahead'])
+        num_layers = sum(key != 'looks_ahead' for key in data.files)
+        tensors = [data[f'arr_{i}'] for i in range(num_layers)]
 
     # Infer hidden structure from tensor shapes
     # tensor[i] has shape (next_layer_size, current_layer_size)
@@ -180,6 +201,7 @@ def load_model(name):
 
     bird = BirdNet(hidden_structure=hidden)
     bird.tensors = tensors
+    bird.looks_ahead = looks_ahead
     bird.alloc_buffers()
     return bird
 
@@ -191,11 +213,7 @@ def load_assets():
         pygame.image.load(address_assets + f'{i}.png').convert_alpha()
         for i in range(10)
     )
-    IMAGES['message'] = pygame.image.load(address_assets + 'message.png').convert_alpha()
     IMAGES['base'] = pygame.image.load(address_assets + 'base.png').convert_alpha()
-    IMAGES['dot'] = pygame.image.load(address_assets + 'dot.png').convert_alpha()
-    IMAGES['bird_dot'] = pygame.image.load(address_assets + 'bird_dot.png').convert_alpha()
-    IMAGES['gameover'] = pygame.image.load(address_assets + 'gameover.png').convert_alpha()
 
 
 def load_random_sprites():
@@ -205,9 +223,6 @@ def load_random_sprites():
     IMAGES['pipe'] = (pygame.transform.rotate(pipe_img, 180), pipe_img)
     player_set = random.choice(PLAYERS_LIST)
     IMAGES['player'] = tuple(pygame.image.load(p).convert_alpha() for p in player_set)
-
-    HITMASKS['pipe'] = (getHitmask(IMAGES['pipe'][0]), getHitmask(IMAGES['pipe'][1]))
-    HITMASKS['player'] = tuple(getHitmask(img) for img in IMAGES['player'])
 
 
 def draw_text(surface, text, x, y, font, color=(255, 255, 255), center=False):
@@ -272,7 +287,7 @@ def main_menu(screen, game_surface, font, font_large):
 
 def delete_model(name):
     """Delete a saved model and its settings."""
-    filepath = os.path.join(models_dir, f"{name}.npz")
+    filepath = model_path(name)
     settings_path = os.path.join(models_dir, f"{name}.json")
     if os.path.exists(filepath):
         os.remove(filepath)
@@ -282,9 +297,10 @@ def delete_model(name):
 
 def model_select_menu(screen, game_surface, font, font_large, mode):
     """Model selection submenu."""
-    models = get_saved_models()
+    models, num_old_format = get_saved_models()
     options = ['NEW (random weights)'] + models + ['BACK']
     selected = 0
+    confirming_delete = False
     clock = pygame.time.Clock()
 
     title = 'SELECT MODEL TO RUN' if mode == 'run' else 'SELECT STARTING WEIGHTS'
@@ -295,7 +311,14 @@ def model_select_menu(screen, game_surface, font, font_large, mode):
                 pygame.quit()
                 sys.exit()
             if event.type == KEYDOWN:
-                if event.key == K_UP:
+                if confirming_delete:
+                    if event.key == K_y:
+                        delete_model(options[selected])
+                        models, num_old_format = get_saved_models()
+                        options = ['NEW (random weights)'] + models + ['BACK']
+                        selected = min(selected, len(options) - 1)
+                    confirming_delete = False
+                elif event.key == K_UP:
                     selected = (selected - 1) % len(options)
                 elif event.key == K_DOWN:
                     selected = (selected + 1) % len(options)
@@ -317,17 +340,16 @@ def model_select_menu(screen, game_surface, font, font_large, mode):
                 elif event.key == K_d or event.key == K_DELETE or event.key == K_BACKSPACE:
                     # Delete selected model (not NEW or BACK)
                     if options[selected] not in ['NEW (random weights)', 'BACK']:
-                        delete_model(options[selected])
-                        # Refresh list
-                        models = get_saved_models()
-                        options = ['NEW (random weights)'] + models + ['BACK']
-                        selected = min(selected, len(options) - 1)
+                        confirming_delete = True
 
         # Draw
         game_surface.blit(IMAGES['background'], (0, 0))
         game_surface.blit(IMAGES['base'], (0, BASEY))
 
         draw_text(game_surface, title, SCREENWIDTH // 2, 60, font, (255, 255, 255), center=True)
+
+        if num_old_format:
+            draw_text(game_surface, f'({num_old_format} old-format files hidden)', SCREENWIDTH // 2, 85, font, (180, 180, 180), center=True)
 
         # Scrollable list (show max 8 items)
         start_idx = max(0, selected - 4)
@@ -352,7 +374,8 @@ def model_select_menu(screen, game_surface, font, font_large, mode):
                 draw_text(game_surface, info2, SCREENWIDTH // 2, SCREENHEIGHT - 75, font, (180, 180, 180), center=True)
             else:
                 draw_text(game_surface, '(no settings saved)', SCREENWIDTH // 2, SCREENHEIGHT - 85, font, (120, 120, 120), center=True)
-            draw_text(game_surface, '[D] Delete', SCREENWIDTH // 2, SCREENHEIGHT - 50, font, (200, 100, 100), center=True)
+            delete_label = 'Delete for good?  [Y] Yes  [N] No' if confirming_delete else '[D] Delete'
+            draw_text(game_surface, delete_label, SCREENWIDTH // 2, SCREENHEIGHT - 50, font, (200, 100, 100), center=True)
 
         screen.blit(scale_to_screen(game_surface, screen), (0, 0))
         pygame.display.update()
@@ -363,6 +386,7 @@ def name_model_screen(screen, game_surface, font, font_large, default_name="", g
     """Screen to input a name for the model, optionally with graph background.
     Returns None if user chooses to skip saving."""
     name = default_name
+    confirming_overwrite = False
     clock = pygame.time.Clock()
 
     # Scale graph to fit screen if provided
@@ -381,14 +405,23 @@ def name_model_screen(screen, game_surface, font, font_large, default_name="", g
                 sys.exit()
             if event.type == KEYDOWN:
                 if event.key == K_RETURN:
-                    return name if name else default_name
-                elif event.key == K_ESCAPE:
+                    chosen = name if name else default_name
+                    if confirming_overwrite or not os.path.exists(model_path(chosen)):
+                        return chosen
+                    confirming_overwrite = True
+                    continue
+                if event.key == K_ESCAPE:
                     return None  # Skip saving
-                elif event.key == K_BACKSPACE:
+                confirming_overwrite = False
+                if event.key == K_BACKSPACE:
                     name = name[:-1]
                 elif event.unicode.isalnum() or event.unicode in '-_':
                     if len(name) < 30:
                         name += event.unicode
+
+        hint = ('Name taken! ENTER to overwrite' if confirming_overwrite
+                else 'ENTER to save | ESC to skip')
+        hint_color = (255, 120, 120) if confirming_overwrite else (150, 150, 150)
 
         # Draw
         if scaled_graph:
@@ -403,7 +436,7 @@ def name_model_screen(screen, game_surface, font, font_large, default_name="", g
             draw_text(screen, 'Enter name:', screen_w // 2, screen_h // 2 - 10, font, (200, 200, 200), center=True)
             display_name = name + '_' if len(name) < 30 else name
             draw_text(screen, display_name, screen_w // 2, screen_h // 2 + 30, font, (255, 255, 0), center=True)
-            draw_text(screen, 'ENTER to save | ESC to skip', screen_w // 2, screen_h // 2 + 80, font, (150, 150, 150), center=True)
+            draw_text(screen, hint, screen_w // 2, screen_h // 2 + 80, font, hint_color, center=True)
         else:
             # Fallback to game surface background
             game_surface.blit(IMAGES['background'], (0, 0))
@@ -412,7 +445,7 @@ def name_model_screen(screen, game_surface, font, font_large, default_name="", g
             draw_text(game_surface, 'Enter name:', SCREENWIDTH // 2, 150, font, (200, 200, 200), center=True)
             display_name = name + '_' if len(name) < 30 else name
             draw_text(game_surface, display_name, SCREENWIDTH // 2, 190, font, (255, 255, 0), center=True)
-            draw_text(game_surface, 'ENTER to save | ESC to skip', SCREENWIDTH // 2, 250, font, (150, 150, 150), center=True)
+            draw_text(game_surface, hint, SCREENWIDTH // 2, 250, font, hint_color, center=True)
             screen.blit(scale_to_screen(game_surface, screen), (0, 0))
 
         pygame.display.update()
@@ -432,22 +465,18 @@ def train_settings_menu(screen, game_surface, font, font_large, model_name=None)
         'fitness_method': saved.get('fitness_method', 'min'),
         'render_skip': str(saved.get('render_skip', 5)),
         'headless': saved.get('headless', False),
+        'max_pipes': str(saved.get('max_pipes', DEFAULT_SETTINGS['max_pipes'])),
     }
 
     # If loading a model, infer structure from it and lock it
     structure_locked = False
     if model_name:
-        try:
-            loaded_model = load_model(model_name)
-            # Infer hidden structure from tensors (exclude input and output layers)
-            inferred_structure = [t.shape[0] for t in loaded_model.tensors[:-1]]
-            settings['hidden_structure'] = inferred_structure
-            structure_locked = True
-        except Exception:
-            pass  # Fall back to editable structure if load fails
+        # Infer hidden structure from tensors (exclude input and output layers)
+        settings['hidden_structure'] = [t.shape[0] for t in load_model(model_name).tensors[:-1]]
+        structure_locked = True
 
     # Menu items: (key, label, type)
-    # type: 'int_slider', 'float_slider', 'text', 'text_int', 'structure', 'selector'
+    # type: 'text', 'text_int', 'structure', 'selector', 'toggle'
     items = [
         ('population', 'Population', 'text_int'),
         ('mutation_rate', 'Mutation Rate', 'text'),
@@ -455,6 +484,7 @@ def train_settings_menu(screen, game_surface, font, font_large, model_name=None)
         ('hidden_structure', 'Network', 'structure'),
         ('runs_per_bird', 'Runs/Bird', 'text_int'),
         ('fitness_method', 'Fitness', 'selector', FITNESS_METHODS),
+        ('max_pipes', 'Max Pipes', 'text_int'),
         ('render_skip', 'Render Skip', 'text_int'),
         ('headless', 'Headless', 'toggle'),
     ]
@@ -467,6 +497,7 @@ def train_settings_menu(screen, game_surface, font, font_large, model_name=None)
         'hidden_structure': 'More nodes = smarter but harder to train',
         'runs_per_bird': 'More = reliable fitness, slower',
         'fitness_method': 'min=consistent, avg=overall, geo/harm=balanced',
+        'max_pipes': 'Runs end here; ties at the top? raise it',
         'render_skip': 'Higher = faster training (visuals only, physics unchanged)',
         'headless': 'No visuals = 10-50x faster (status printed to console)',
     }
@@ -551,6 +582,10 @@ def train_settings_menu(screen, game_surface, font, font_large, model_name=None)
                                 settings['render_skip'] = max(1, int(settings['render_skip']))
                             except ValueError:
                                 settings['render_skip'] = 5
+                            try:
+                                settings['max_pipes'] = max(1, int(settings['max_pipes']))
+                            except ValueError:
+                                settings['max_pipes'] = DEFAULT_SETTINGS['max_pipes']
                             # Save settings for next time
                             save_training_settings(settings)
                             return STATE_TRAIN, settings
@@ -561,11 +596,7 @@ def train_settings_menu(screen, game_surface, font, font_large, model_name=None)
                             structure_cursor = 0
                     elif event.key == K_LEFT and selected < len(items):
                         item = items[selected]
-                        if item[2] == 'int_slider':
-                            settings[item[0]] = max(item[3], settings[item[0]] - item[5])
-                        elif item[2] == 'float_slider':
-                            settings[item[0]] = max(item[3], round(settings[item[0]] - item[5], 2))
-                        elif item[2] == 'selector':
+                        if item[2] == 'selector':
                             options = item[3]
                             idx = options.index(settings[item[0]])
                             settings[item[0]] = options[(idx - 1) % len(options)]
@@ -573,11 +604,7 @@ def train_settings_menu(screen, game_surface, font, font_large, model_name=None)
                             settings[item[0]] = not settings[item[0]]
                     elif event.key == K_RIGHT and selected < len(items):
                         item = items[selected]
-                        if item[2] == 'int_slider':
-                            settings[item[0]] = min(item[4], settings[item[0]] + item[5])
-                        elif item[2] == 'float_slider':
-                            settings[item[0]] = min(item[4], round(settings[item[0]] + item[5], 2))
-                        elif item[2] == 'selector':
+                        if item[2] == 'selector':
                             options = item[3]
                             idx = options.index(settings[item[0]])
                             settings[item[0]] = options[(idx + 1) % len(options)]
@@ -608,7 +635,7 @@ def train_settings_menu(screen, game_surface, font, font_large, model_name=None)
                     draw_text(game_surface, f'{prefix}{label}: {struct_str} (locked)', SCREENWIDTH // 2, y_pos, font, locked_color, center=True)
                 elif editing_structure and is_selected:
                     # Show editable structure
-                    struct_str = '3-['
+                    struct_str = '5-['
                     for j, s in enumerate(struct):
                         if j == structure_cursor:
                             struct_str += f'[{s}]'
@@ -641,14 +668,6 @@ def train_settings_menu(screen, game_surface, font, font_large, model_name=None)
                 toggle_color = (100, 255, 100) if val else color
                 draw_text(game_surface, f'{prefix}{label}: < {display_val} >', SCREENWIDTH // 2, y_pos, font, toggle_color if is_selected else color, center=True)
 
-            else:  # sliders
-                val = settings[key]
-                if isinstance(val, float):
-                    val_str = f'{val:.2f}'
-                else:
-                    val_str = str(int(val))
-                draw_text(game_surface, f'{prefix}{label}: {val_str}', SCREENWIDTH // 2, y_pos, font, color, center=True)
-
             y_pos += 35
 
         # Controls hint
@@ -673,29 +692,85 @@ def train_settings_menu(screen, game_surface, font, font_large, model_name=None)
         clock.tick(60)
 
 
-def play_game(screen, game_surface, font):
-    """Manual play mode - single player controlled bird."""
+def new_pipe(x):
+    """A pipe with a random gap; 'gap' is the y where its lower half starts."""
+    return {'x': x, 'gap': random.randrange(GAP_Y_MIN, GAP_Y_MAX) + PIPEGAPSIZE}
+
+
+def pipe_view(pipes, bird_x, looks_ahead):
+    """The two pipes a network sees, as (dx1, gap1, dx2, gap2).
+
+    Nets that look ahead switch to the next pipe once the bird has cleared one.
+    Nets trained before that rule kept watching a pipe until it had scrolled
+    off the training screen, and only fly properly if they still do.
+    """
+    shift = bird_x - BIRD_X  # the screensaver's bird sits further right
+    cleared_x = BIRD_X + COLLISION_MARGIN - PIPE_WIDTH if looks_ahead else -PIPE_WIDTH
+    i = 0
+    while pipes[i]['x'] - shift < cleared_x:
+        i += 1
+
+    pipe1 = pipes[i]
+    dx1 = (pipe1['x'] + 20) - (bird_x + 12)
+    if i + 1 < len(pipes):
+        pipe2 = pipes[i + 1]
+        return dx1, pipe1['gap'], (pipe2['x'] + 20) - (bird_x + 12), pipe2['gap']
+    # Not spawned yet: assume it follows at the same height
+    return dx1, pipe1['gap'], dx1 + PIPE_SPACING, pipe1['gap']
+
+
+def wants_flap(bird, pipes):
+    """The network's decision for a single bird."""
+    dx1, gap1, dx2, gap2 = pipe_view(pipes, bird.x, bird.looks_ahead)
+    bird.set_input(dx1, bird.y - gap1 + DY_OFFSET, dx2, bird.y - gap2 + DY_OFFSET, bird.birdVelY)
+    return bird.fly_up()
+
+
+def move_bird(bird, flap, speed=1.0):
+    """One frame of bird physics. `speed` < 1 plays in slow motion."""
+    if flap and bird.y > 0:
+        bird.birdVelY = FLAP_STRENGTH * speed
+    bird.birdVelY = min(bird.birdVelY + GRAVITY * speed, MAX_FALL_SPEED * speed)
+    bird.y += bird.birdVelY
+
+
+def move_pipes(pipes, speed=1.0):
+    """Scroll pipes left and drop the ones that have left the screen."""
+    for pipe in pipes:
+        pipe['x'] += PIPE_SPEED * speed
+    if pipes[0]['x'] < -PIPE_WIDTH:
+        pipes.pop(0)
+
+
+def cleared_pipe(pipes, bird_x):
+    """Whether the bird passed the middle of a pipe this frame."""
+    player_mid = bird_x + PLAYER_WIDTH / 2
+    return any(0 <= player_mid - (pipe['x'] + PIPE_WIDTH / 2) < 4 for pipe in pipes)
+
+
+def has_crashed(bird, pipes):
+    """Whether the bird is touching the ground, the ceiling or a pipe."""
+    if bird.y >= BASEY - 1 - PLAYER_HEIGHT or bird.y < 0:
+        return True
+    left = bird.x + COLLISION_MARGIN
+    right = bird.x + PLAYER_WIDTH - COLLISION_MARGIN
+    return any(right >= pipe['x'] and left <= pipe['x'] + PIPE_WIDTH
+               and (bird.y <= pipe['gap'] - PIPEGAPSIZE - COLLISION_MARGIN
+                    or bird.y >= pipe['gap'] - PLAYER_HEIGHT + COLLISION_MARGIN)
+               for pipe in pipes)
+
+
+def single_bird_game(screen, game_surface, font, bird, hud_lines, human):
+    """Fly one bird, steered by the player or by its network, until it crashes."""
     load_random_sprites()
 
-    bird_x = SCREENWIDTH * 0.2
-    bird_y = SCREENHEIGHT / 2
-    bird_vel_y = 0
+    bird.x = BIRD_X
+    bird.y = SCREENHEIGHT / 2
+    bird.birdVelY = 0
 
     basex = 0
     baseShift = IMAGES['base'].get_width() - SCREENWIDTH
-
-    # Pipes
-    newPipe1 = getRandomPipe()
-    newPipe2 = getRandomPipe()
-    upperPipes = [
-        {'x': SCREENWIDTH + 200, 'y': newPipe1[0]['y']},
-        {'x': SCREENWIDTH + 200 + PIPE_SPACING, 'y': newPipe2[0]['y']},
-    ]
-    lowerPipes = [
-        {'x': SCREENWIDTH + 200, 'y': newPipe1[1]['y']},
-        {'x': SCREENWIDTH + 200 + PIPE_SPACING, 'y': newPipe2[1]['y']},
-    ]
-
+    pipes = [new_pipe(SCREENWIDTH + 200), new_pipe(SCREENWIDTH + 200 + PIPE_SPACING)]
     score = 0
     clock = pygame.time.Clock()
 
@@ -708,63 +783,50 @@ def play_game(screen, game_surface, font):
             if event.type == KEYDOWN:
                 if event.key == K_ESCAPE:
                     return STATE_MENU
-                if event.key == K_SPACE or event.key == K_UP:
+                if human and event.key in (K_SPACE, K_UP):
                     flap = True
 
-        # Flap
-        if flap and bird_y > 0:
-            bird_vel_y = FLAP_STRENGTH
+        if not human:
+            flap = wants_flap(bird, pipes)
 
-        # Gravity
-        if bird_vel_y < MAX_FALL_SPEED:
-            bird_vel_y += GRAVITY
-        bird_y += bird_vel_y
+        move_bird(bird, flap)
+        move_pipes(pipes)
+        if pipes[-1]['x'] < SCREENWIDTH - PIPE_SPACING:
+            pipes.append(new_pipe(PIPE_SPAWN_X))
 
-        # Move pipes
-        for uPipe, lPipe in zip(upperPipes, lowerPipes):
-            uPipe['x'] += PIPE_SPEED
-            lPipe['x'] += PIPE_SPEED
+        if cleared_pipe(pipes, bird.x):
+            score += 1
 
-        # Add new pipe when last pipe has moved onto screen enough
-        if upperPipes[-1]['x'] < SCREENWIDTH - PIPE_SPACING:
-            newPipe = getRandomPipe()
-            upperPipes.append(newPipe[0])
-            lowerPipes.append(newPipe[1])
-
-        # Remove off-screen pipe
-        if upperPipes[0]['x'] < -PIPE_WIDTH:
-            upperPipes.pop(0)
-            lowerPipes.pop(0)
-
-        # Check score
-        playerMidPos = bird_x + PLAYER_WIDTH / 2
-        for pipe in upperPipes:
-            pipeMidPos = pipe['x'] + PIPE_WIDTH / 2
-            if pipeMidPos <= playerMidPos < pipeMidPos + 4:
-                score += 1
-
-        # Check crash
-        crash = checkCrash({'x': bird_x, 'y': bird_y, 'index': 0}, upperPipes, lowerPipes)
-        if crash[0]:
+        if has_crashed(bird, pipes):
             return STATE_MENU
 
         # Draw
         basex = -((-basex + 4) % baseShift)
         game_surface.blit(IMAGES['background'], (0, 0))
-
-        for uPipe, lPipe in zip(upperPipes, lowerPipes):
-            game_surface.blit(IMAGES['pipe'][0], (uPipe['x'], uPipe['y']))
-            game_surface.blit(IMAGES['pipe'][1], (lPipe['x'], lPipe['y']))
-
+        for pipe in pipes:
+            game_surface.blit(IMAGES['pipe'][0], (pipe['x'], pipe['gap'] - PIPEGAPSIZE - PIPE_HEIGHT))
+            game_surface.blit(IMAGES['pipe'][1], (pipe['x'], pipe['gap']))
         game_surface.blit(IMAGES['base'], (basex, BASEY))
-        game_surface.blit(IMAGES['player'][1], (bird_x, bird_y))
+        game_surface.blit(IMAGES['player'][1], (bird.x, bird.y))
         showScore(game_surface, score)
-
-        draw_text(game_surface, 'ESC: Menu', 5, 5, font, (255, 255, 255))
+        for i, line in enumerate(hud_lines):
+            draw_text(game_surface, line, 5, 5 + i * 20, font, (255, 255, 255))
 
         screen.blit(scale_to_screen(game_surface, screen), (0, 0))
         pygame.display.flip()
         clock.tick_busy_loop(60)
+
+
+def play_game(screen, game_surface, font):
+    """Manual play mode - single player controlled bird."""
+    return single_bird_game(screen, game_surface, font, BirdNet(), ['ESC: Menu'], human=True)
+
+
+def run_model_game(screen, game_surface, font, model_name):
+    """Run a trained model - watch single AI bird play."""
+    bird = load_model(model_name) if model_name else BirdNet()
+    hud_lines = [f"Model: {model_name or 'Random'}", 'ESC: Menu']
+    return single_bird_game(screen, game_surface, font, bird, hud_lines, human=False)
 
 
 def screensaver_mode(screen, font):
@@ -808,7 +870,7 @@ def screensaver_mode(screen, font):
     SPEED_FACTOR = 0.4
 
     # Try to load 45kGOLD model, fall back to first available or random
-    models = get_saved_models()
+    models, _ = get_saved_models()
     model_name = None
     for m in models:
         if '45k' in m.lower() or 'gold' in m.lower():
@@ -833,24 +895,16 @@ def screensaver_mode(screen, font):
 
     # Scaled constants
     BASEY_HR = BASEY * RENDER_SCALE
-    PIPE_WIDTH_HR = PIPE_WIDTH * RENDER_SCALE
-    PLAYER_WIDTH_HR = PLAYER_WIDTH * RENDER_SCALE
 
     # Initialize pipes across the wide screen (in original coordinates)
-    upperPipes = []
-    lowerPipes = []
     # Calculate width in original coordinates
     GAME_WIDTH = WIDE_WIDTH // RENDER_SCALE
     # Calculate how many pipes we need based on screen width
     num_initial_pipes = (GAME_WIDTH // PIPE_SPACING) + 3
     # Start first pipe just ahead of the bird so pipes are visible immediately
     pipe_start_x = int(bird.x) + 100
-    for i in range(num_initial_pipes):
-        newPipe = getRandomPipe()
-        upperPipes.append({'x': pipe_start_x + i * PIPE_SPACING, 'y': newPipe[0]['y']})
-        lowerPipes.append({'x': pipe_start_x + i * PIPE_SPACING, 'y': newPipe[1]['y']})
+    pipes = [new_pipe(pipe_start_x + i * PIPE_SPACING) for i in range(num_initial_pipes)]
 
-    score = 0
     clock = pygame.time.Clock()
 
     while True:
@@ -868,66 +922,15 @@ def screensaver_mode(screen, font):
                 pygame.display.set_mode((SCREENWIDTH * 2, SCREENHEIGHT * 2), pygame.RESIZABLE)
                 return STATE_MENU
 
-        # AI decision - both pipes visible
-        # Find first pipe ahead of bird
-        pipe_idx = 0
-        for i, pipe in enumerate(upperPipes):
-            if pipe['x'] + PIPE_WIDTH > bird.x:
-                pipe_idx = i
-                break
-
-        pipe1_x = upperPipes[pipe_idx]['x']
-        pipe1_gap_y = lowerPipes[pipe_idx]['y']
-        dx1 = (pipe1_x + 20) - (bird.x + 12)
-        dy1 = (bird.y + 12) - (pipe1_gap_y - 50)
-
-        if pipe_idx + 1 < len(upperPipes):
-            pipe2_x = upperPipes[pipe_idx + 1]['x']
-            pipe2_gap_y = lowerPipes[pipe_idx + 1]['y']
-        else:
-            pipe2_x = pipe1_x + PIPE_SPACING
-            pipe2_gap_y = pipe1_gap_y
-
-        dx2 = (pipe2_x + 20) - (bird.x + 12)
-        dy2 = (bird.y + 12) - (pipe2_gap_y - 50)
-
-        bird.set_input(dx1, dy1, dx2, dy2, bird.birdVelY)
-        if bird.fly_up() and bird.y > 0:
-            bird.birdVelY = FLAP_STRENGTH * SPEED_FACTOR
-
-        # Physics (scaled for slow-mo screensaver effect)
-        if bird.birdVelY < MAX_FALL_SPEED * SPEED_FACTOR:
-            bird.birdVelY += GRAVITY * SPEED_FACTOR
-        bird.y += bird.birdVelY
-
-        # Move pipes (scaled for slow-mo)
-        for uPipe, lPipe in zip(upperPipes, lowerPipes):
-            uPipe['x'] += PIPE_SPEED * SPEED_FACTOR
-            lPipe['x'] += PIPE_SPEED * SPEED_FACTOR
+        move_bird(bird, wants_flap(bird, pipes), SPEED_FACTOR)
+        move_pipes(pipes, SPEED_FACTOR)
 
         # Add new pipes on the right (spawn earlier for wide screen)
-        if upperPipes[-1]['x'] < GAME_WIDTH:
-            newPipe = getRandomPipe()
-            new_x = upperPipes[-1]['x'] + PIPE_SPACING
-            upperPipes.append({'x': new_x, 'y': newPipe[0]['y']})
-            lowerPipes.append({'x': new_x, 'y': newPipe[1]['y']})
+        if pipes[-1]['x'] < GAME_WIDTH:
+            pipes.append(new_pipe(pipes[-1]['x'] + PIPE_SPACING))
 
-        # Remove pipes that have gone off the left side
-        while upperPipes and upperPipes[0]['x'] < -PIPE_WIDTH:
-            upperPipes.pop(0)
-            lowerPipes.pop(0)
-
-        # Score
-        playerMidPos = bird.x + PLAYER_WIDTH / 2
-        for pipe in upperPipes:
-            pipeMidPos = pipe['x'] + PIPE_WIDTH / 2
-            if pipeMidPos <= playerMidPos < pipeMidPos + 4:
-                score += 1
-
-        # Crash detection - reset bird if crashed (screensaver never ends)
-        crash = checkCrash({'x': bird.x, 'y': bird.y, 'index': 0}, upperPipes, lowerPipes)
-        if crash[0]:
-            # Reset bird position instead of exiting
+        # Reset the bird instead of exiting (screensaver never ends)
+        if has_crashed(bird, pipes):
             bird.y = SCREENHEIGHT / 2
             bird.birdVelY = 0
 
@@ -935,9 +938,10 @@ def screensaver_mode(screen, font):
         wide_surface.blit(tiled_bg, (0, 0))
 
         # Draw pipes (scale coordinates to high-res)
-        for uPipe, lPipe in zip(upperPipes, lowerPipes):
-            wide_surface.blit(pipe_upper_hr, (int(uPipe['x'] * RENDER_SCALE), int(uPipe['y'] * RENDER_SCALE)))
-            wide_surface.blit(pipe_lower_hr, (int(lPipe['x'] * RENDER_SCALE), int(lPipe['y'] * RENDER_SCALE)))
+        for pipe in pipes:
+            pipe_x = int(pipe['x'] * RENDER_SCALE)
+            wide_surface.blit(pipe_upper_hr, (pipe_x, int((pipe['gap'] - PIPEGAPSIZE - PIPE_HEIGHT) * RENDER_SCALE)))
+            wide_surface.blit(pipe_lower_hr, (pipe_x, int(pipe['gap'] * RENDER_SCALE)))
 
         # Draw base (tiled, high-res) - scroll speed also scaled
         basex = -((-basex + 4 * SPEED_FACTOR) % base_width)
@@ -954,117 +958,6 @@ def screensaver_mode(screen, font):
         clock.tick_busy_loop(60)  # More precise timing than tick()
 
 
-def run_model_game(screen, game_surface, font, model_name):
-    """Run a trained model - watch single AI bird play."""
-    load_random_sprites()
-
-    # Load or create bird
-    if model_name:
-        bird = load_model(model_name)
-    else:
-        bird = BirdNet()
-
-    bird.x = SCREENWIDTH * 0.2
-    bird.y = SCREENHEIGHT / 2
-    bird.birdVelY = 0
-
-    basex = 0
-    baseShift = IMAGES['base'].get_width() - SCREENWIDTH
-
-    newPipe1 = getRandomPipe()
-    newPipe2 = getRandomPipe()
-    upperPipes = [
-        {'x': SCREENWIDTH + 200, 'y': newPipe1[0]['y']},
-        {'x': SCREENWIDTH + 200 + PIPE_SPACING, 'y': newPipe2[0]['y']},
-    ]
-    lowerPipes = [
-        {'x': SCREENWIDTH + 200, 'y': newPipe1[1]['y']},
-        {'x': SCREENWIDTH + 200 + PIPE_SPACING, 'y': newPipe2[1]['y']},
-    ]
-
-    score = 0
-    clock = pygame.time.Clock()
-
-    while True:
-        for event in pygame.event.get():
-            if event.type == QUIT:
-                pygame.quit()
-                sys.exit()
-            if event.type == KEYDOWN and event.key == K_ESCAPE:
-                return STATE_MENU
-
-        # AI decision - both pipes visible (5 inputs)
-        pipe1_x = upperPipes[0]['x']
-        pipe1_gap_y = lowerPipes[0]['y']
-        dx1 = (pipe1_x + 20) - (bird.x + 12)
-        dy1 = (bird.y + 12) - (pipe1_gap_y - 50)
-
-        if len(upperPipes) > 1:
-            pipe2_x = upperPipes[1]['x']
-            pipe2_gap_y = lowerPipes[1]['y']
-        else:
-            pipe2_x = pipe1_x + PIPE_SPACING
-            pipe2_gap_y = pipe1_gap_y
-
-        dx2 = (pipe2_x + 20) - (bird.x + 12)
-        dy2 = (bird.y + 12) - (pipe2_gap_y - 50)
-
-        bird.set_input(dx1, dy1, dx2, dy2, bird.birdVelY)
-        if bird.fly_up() and bird.y > 0:
-            bird.birdVelY = FLAP_STRENGTH
-
-        # Physics
-        if bird.birdVelY < MAX_FALL_SPEED:
-            bird.birdVelY += GRAVITY
-        bird.y += bird.birdVelY
-
-        # Move pipes
-        for uPipe, lPipe in zip(upperPipes, lowerPipes):
-            uPipe['x'] += PIPE_SPEED
-            lPipe['x'] += PIPE_SPEED
-
-        if upperPipes[-1]['x'] < SCREENWIDTH - PIPE_SPACING:
-            newPipe = getRandomPipe()
-            upperPipes.append(newPipe[0])
-            lowerPipes.append(newPipe[1])
-
-        if upperPipes[0]['x'] < -PIPE_WIDTH:
-            upperPipes.pop(0)
-            lowerPipes.pop(0)
-
-        # Score
-        playerMidPos = bird.x + PLAYER_WIDTH / 2
-        for pipe in upperPipes:
-            pipeMidPos = pipe['x'] + PIPE_WIDTH / 2
-            if pipeMidPos <= playerMidPos < pipeMidPos + 4:
-                score += 1
-
-        # Crash
-        crash = checkCrash({'x': bird.x, 'y': bird.y, 'index': 0}, upperPipes, lowerPipes)
-        if crash[0]:
-            return STATE_MENU
-
-        # Draw
-        basex = -((-basex + 4) % baseShift)
-        game_surface.blit(IMAGES['background'], (0, 0))
-
-        for uPipe, lPipe in zip(upperPipes, lowerPipes):
-            game_surface.blit(IMAGES['pipe'][0], (uPipe['x'], uPipe['y']))
-            game_surface.blit(IMAGES['pipe'][1], (lPipe['x'], lPipe['y']))
-
-        game_surface.blit(IMAGES['base'], (basex, BASEY))
-        game_surface.blit(IMAGES['player'][1], (bird.x, bird.y))
-        showScore(game_surface, score)
-
-        name_display = model_name if model_name else 'Random'
-        draw_text(game_surface, f'Model: {name_display}', 5, 5, font, (255, 255, 255))
-        draw_text(game_surface, 'ESC: Menu', 5, 25, font, (255, 255, 255))
-
-        screen.blit(scale_to_screen(game_surface, screen), (0, 0))
-        pygame.display.update()
-        clock.tick(60)
-
-
 def train_game(screen, game_surface, font, font_large, model_name, settings=None):
     """Training mode with evolution and multi-run evaluation."""
     import csv
@@ -1079,6 +972,7 @@ def train_game(screen, game_surface, font, font_large, model_name, settings=None
     runs_per_bird = settings.get('runs_per_bird', 3)
     render_skip = settings.get('render_skip', 5)
     headless = settings.get('headless', False)
+    max_pipes = settings.get('max_pipes', DEFAULT_SETTINGS['max_pipes'])
 
     # Initialize population with settings
     population = Population(
@@ -1088,9 +982,12 @@ def train_game(screen, game_surface, font, font_large, model_name, settings=None
         hidden_structure=settings['hidden_structure']
     )
 
-    if model_name:
+    template = load_model(model_name) if model_name else None
+    # A model keeps the pipe view it was trained with when training continues.
+    looks_ahead = template.looks_ahead if template else True
+
+    if template:
         # Load weights into all birds
-        template = load_model(model_name)
         for idx, bird in enumerate(population.individuals):
             for i, tensor in enumerate(template.tensors):
                 bird.tensors[i] = tensor.copy()
@@ -1102,13 +999,11 @@ def train_game(screen, game_surface, font, font_large, model_name, settings=None
     # Stack tensors for batch inference (must be called after any weight modifications)
     population.stack_tensors(repeats=runs_per_bird)
 
-    birds = population.individuals
     generation = 1
 
     # Tracking best-ever values
     best_pipes_ever = 0          # Highest pipe count ever achieved
     best_fitness_ever = 0        # Highest fitness value ever (harm/min/avg/geo)
-    best_fitness_pipes = 0       # Pipe count when best fitness was achieved
     best_raw_ever = 0            # Highest raw distance in any single run ever
 
     # Training log for graphs
@@ -1116,6 +1011,7 @@ def train_game(screen, game_surface, font, font_large, model_name, settings=None
 
     # Diagnostic log for failure analysis
     now = datetime.now()
+    autosave_name = now.strftime('autosave_%m%d_%H%M%S')
     diag_outputs_dir = os.path.join(os.path.dirname(__file__), 'outputs', now.strftime('%Y-%m-%d'))
     os.makedirs(diag_outputs_dir, exist_ok=True)
     diag_log_path = os.path.join(diag_outputs_dir, f'{now.strftime("%H%M%S")}_diagnostic.log')
@@ -1174,15 +1070,19 @@ def train_game(screen, game_surface, font, font_large, model_name, settings=None
             ax2.tick_params(labelsize=tick_size - 2, colors=color)
             return ax2
 
-        # Best Fitness with min/max run range
-        latest_min = winner_min[-1] / PIPE_SPACING if winner_min else 0
-        latest_max = winner_max[-1] / PIPE_SPACING if winner_max else 0
-        axes[0, 0].fill_between(gens, winner_min, winner_max, alpha=0.2, color='blue',
-                                 label=f'min/max: {latest_min:.1f}/{latest_max:.1f}')
+        # Best Fitness with min/max run range. Min fitness ends a bird's runs
+        # together at its first death, so there is no range to show.
+        title = f'Most Fit Bird ({fitness_label})'
+        if fitness_method != 'min':
+            title += ' ± min/max'
+            latest_min = winner_min[-1] / PIPE_SPACING if winner_min else 0
+            latest_max = winner_max[-1] / PIPE_SPACING if winner_max else 0
+            axes[0, 0].fill_between(gens, winner_min, winner_max, alpha=0.2, color='blue',
+                                     label=f'min/max: {latest_min:.1f}/{latest_max:.1f}')
         latest_fitness = gen_best_fitness[-1] if gen_best_fitness else 0
         latest_pipes = latest_fitness / PIPE_SPACING
         axes[0, 0].plot(gens, gen_best_fitness, 'b-', linewidth=2, label=f'Fitness: {latest_pipes:.1f} pipes')
-        axes[0, 0].set_title(f'Most Fit Bird ({fitness_label}) ± min/max', fontsize=title_size)
+        axes[0, 0].set_title(title, fontsize=title_size)
         axes[0, 0].set_xlabel('Gen', fontsize=label_size)
         axes[0, 0].set_ylabel('Fitness (dist)', fontsize=label_size, color='blue')
         axes[0, 0].tick_params(labelsize=tick_size, colors='blue')
@@ -1205,7 +1105,8 @@ def train_game(screen, game_surface, font, font_large, model_name, settings=None
 
         # Best Raw Distance (single run max)
         axes[1, 0].plot(gens, gen_best_raw, 'c-', linewidth=2)
-        axes[1, 0].set_title('Best Raw (single run)', fontsize=title_size)
+        axes[1, 0].set_title('Best Raw (cut at first death)' if fitness_method == 'min'
+                             else 'Best Raw (single run)', fontsize=title_size)
         axes[1, 0].set_xlabel('Gen', fontsize=label_size)
         axes[1, 0].set_ylabel('Distance', fontsize=label_size, color='darkcyan')
         axes[1, 0].tick_params(labelsize=tick_size, colors='darkcyan')
@@ -1272,18 +1173,38 @@ def train_game(screen, game_surface, font, font_large, model_name, settings=None
 
     clock = pygame.time.Clock()
 
+    def bird_from_weights(weights):
+        """A saveable bird holding a copy of `weights`."""
+        bird = BirdNet(hidden_structure=settings['hidden_structure'])
+        bird.tensors = [t.copy() for t in weights]
+        bird.looks_ahead = looks_ahead
+        return bird
+
+    def pick_best_bird():
+        """Re-fly the finalists on fresh courses and return the winner.
+
+        A generation's top score is partly luck. The model training started
+        from is a finalist too, so it is only replaced by one that tests better.
+        """
+        screen.fill((30, 30, 30))
+        draw_text(screen, 'Testing the best birds...', screen.get_width() // 2,
+                  screen.get_height() // 2, font_large, (255, 255, 255), center=True)
+        pygame.display.update()
+
+        finalists = [population.best_ever_weights] if population.best_ever_weights is not None else []
+        if template:
+            finalists.append(template.tensors)
+        parents, _ = population.population_divide()
+        finalists += [bird.tensors for bird in parents[:RETEST_FINALISTS]]
+        mean_pipes = retest(finalists, looks_ahead)
+        pygame.event.clear(KEYDOWN)  # keys pressed while waiting aren't for the name screen
+        return bird_from_weights(finalists[int(np.argmax(mean_pipes))])
+
     def save_and_generate_graphs():
         """Save model and generate training graphs."""
         import io
 
-        # Prepare best bird for saving
-        if population.best_ever_weights is not None:
-            best_bird = BirdNet(hidden_structure=settings['hidden_structure'])
-            for i, tensor in enumerate(population.best_ever_weights):
-                best_bird.tensors[i] = tensor.copy()
-        else:
-            population.sort()
-            best_bird = population.individuals[0]
+        best_bird = pick_best_bird()
 
         # Generate graph first (to show while naming)
         graph_surface = None
@@ -1335,7 +1256,7 @@ def train_game(screen, game_surface, font, font_large, model_name, settings=None
             # Save CSV log
             if training_log:
                 with open(log_file, 'w', newline='') as f:
-                    writer = csv.DictWriter(f, fieldnames=['generation', 'gen_best_fitness', 'mean_fitness', 'sigma', 'gen_best_pipes', 'gen_best_raw', 'winner_min', 'winner_max'])
+                    writer = csv.DictWriter(f, fieldnames=['generation', 'gen_best_fitness', 'mean_fitness', 'sigma', 'gen_best_pipes', 'gen_best_raw', 'winner_min', 'winner_max', 'capped_runs'])
                     writer.writeheader()
                     writer.writerows(training_log)
                 print(f"Training log saved to {log_file}")
@@ -1351,6 +1272,10 @@ def train_game(screen, game_surface, font, font_large, model_name, settings=None
             if fig and plt:
                 plt.close(fig)
 
+        # The user has now saved or declined, so the safety copy is done with
+        if save_name != autosave_name:
+            delete_model(autosave_name)
+
         # Close diagnostic log
         diag_log.close()
         print(f"Diagnostic log saved to {diag_log_path}")
@@ -1361,8 +1286,8 @@ def train_game(screen, game_surface, font, font_large, model_name, settings=None
     # other runs need not be flown out.
     stop_at_first_death = fitness_method == 'min'
 
-    num_birds = len(birds)
-    bird_x = SCREENWIDTH * 0.2
+    num_birds = len(population.individuals)
+    bird_x = BIRD_X
 
     # Cache image references to avoid dict lookups in render loop
     bg_img = IMAGES['background']
@@ -1392,6 +1317,26 @@ def train_game(screen, game_surface, font, font_large, model_name, settings=None
     headless_update_counter = 0
     headless_last_time = 0.0
 
+    def save_requested():
+        """Handle window events; True when the user asked to save and exit."""
+        for event in pygame.event.get():
+            if event.type == QUIT:
+                pygame.quit()
+                sys.exit()
+            if event.type == KEYDOWN and event.key == K_ESCAPE:
+                return True
+        return False
+
+    def wait_for(jobs):
+        """Wait for the other slices with the window still responsive.
+        False when the user asked to save and exit."""
+        for job in jobs:
+            while not job.ready():
+                if save_requested():
+                    return False
+                job.wait(0.02)
+        return True
+
     def on_frame(pipes, bird_y, alive, run_of_slot, score, num_alive):
         """Events, rendering and headless status for the main slice, once a
         frame. Returns True when the user asked to save and exit."""
@@ -1399,23 +1344,9 @@ def train_game(screen, game_surface, font, font_large, model_name, settings=None
         render_counter -= 1
         headless_update_counter += 1
 
-        # In headless mode, use pump() and only check events every 1000 frames
-        if headless:
-            if headless_update_counter % 1000 == 0:
-                pygame.event.pump()  # Prevents OS from thinking app is frozen
-                for event in pygame.event.get():
-                    if event.type == QUIT:
-                        pygame.quit()
-                        sys.exit()
-                    if event.type == KEYDOWN and event.key == K_ESCAPE:
-                        return True
-        else:
-            for event in pygame.event.get():
-                if event.type == QUIT:
-                    pygame.quit()
-                    sys.exit()
-                if event.type == KEYDOWN and event.key == K_ESCAPE:
-                    return True
+        # Headless checks for events only every 1000 frames
+        if (not headless or headless_update_counter % 1000 == 0) and save_requested():
+            return True
 
         # Render every N frames (physics runs every frame regardless)
         if not headless and render_counter <= 0:
@@ -1474,13 +1405,14 @@ def train_game(screen, game_surface, font, font_large, model_name, settings=None
         gap_seed = random.getrandbits(63)
         jobs = [pool.apply_async(_simulate_slice,
                                  (slice_layers(net, start * runs_per_bird, stop * runs_per_bird),
-                                  stop - start, runs_per_bird, gap_seed, stop_at_first_death))
+                                  stop - start, runs_per_bird, gap_seed, stop_at_first_death,
+                                  max_pipes, looks_ahead))
                 for start, stop in slices[1:]]
         start, stop = slices[0]
         main_net = net if processes == 1 else BatchNet(slice_layers(net, 0, stop * runs_per_bird))
         main_result = simulate_generation(main_net, stop - start, runs_per_bird, gap_seed,
-                                          stop_at_first_death, on_frame)
-        if main_result is None:
+                                          stop_at_first_death, max_pipes, looks_ahead, on_frame)
+        if main_result is None or not wait_for(jobs):
             if pool is not None:
                 pool.terminate()
             save_and_generate_graphs()
@@ -1497,7 +1429,7 @@ def train_game(screen, game_surface, font, font_large, model_name, settings=None
 
         # The flat per-instance arrays reshape straight into (bird, run).
         distances_array = merged['distances'].reshape(num_birds, runs_per_bird)
-        cumulative_scores = merged['scores'].reshape(num_birds, runs_per_bird).sum(axis=1)
+        capped_runs = int(np.sum(merged['scores'] >= max_pipes))
 
         # After all runs: calculate fitness based on method (vectorized for Mac Silicon)
 
@@ -1508,7 +1440,7 @@ def train_game(screen, game_surface, font, font_large, model_name, settings=None
         elif fitness_method == 'geo':
             # Geometric mean: (d1 * d2 * ... * dn)^(1/n)
             safe_distances = np.maximum(distances_array, 1)  # Avoid zero
-            fitness_values = np.prod(safe_distances, axis=1) ** (1.0 / runs_per_bird)
+            fitness_values = np.exp(np.mean(np.log(safe_distances), axis=1))  # logs: the product overflows
         elif fitness_method == 'harm':
             # Harmonic mean: n / (1/d1 + 1/d2 + ... + 1/dn)
             safe_distances = np.maximum(distances_array, 1)  # Avoid zero
@@ -1516,20 +1448,15 @@ def train_game(screen, game_surface, font, font_large, model_name, settings=None
         else:
             fitness_values = np.mean(distances_array, axis=1)  # Fallback to avg
 
-        for i, bird in enumerate(birds):
-            bird.distance = fitness_values[i]
-
-        # Sort using numpy argsort (faster than Python sorted with lambda)
-        sorted_indices = np.argsort(-fitness_values)  # Negative for descending
-        birds[:] = [birds[i] for i in sorted_indices]
+        # Credit and sort the birds, best first
+        sorted_indices = population.rank(fitness_values)
         distances_array = distances_array[sorted_indices]
-        cumulative_scores = cumulative_scores[sorted_indices]
 
         # Calculate stats for logging (birds now sorted by fitness, best is index 0)
         fitness_values = fitness_values[sorted_indices]
         mean_fitness = sum(fitness_values) / len(fitness_values)
         sigma = (sum((d - mean_fitness) ** 2 for d in fitness_values) / len(fitness_values)) ** 0.5
-        gen_best_fitness = birds[0].distance
+        gen_best_fitness = fitness_values[0]
 
         # Min/max individual runs for the winning bird (for graph range display)
         winner_min_run = float(np.min(distances_array[0]))
@@ -1540,9 +1467,6 @@ def train_game(screen, game_surface, font, font_large, model_name, settings=None
                                    generation, diag_log, gen_best_fitness, fitness_label,
                                    winner_min_run, winner_max_run)
 
-        # Pipes for the best fitness bird this generation
-        best_fitness_bird_pipes = cumulative_scores[0] // runs_per_bird
-
         # Update best-ever tracking
         if gen_best_pipes > best_pipes_ever:
             best_pipes_ever = gen_best_pipes
@@ -1552,7 +1476,6 @@ def train_game(screen, game_surface, font, font_large, model_name, settings=None
 
         if gen_best_fitness > best_fitness_ever:
             best_fitness_ever = gen_best_fitness
-            best_fitness_pipes = best_fitness_bird_pipes
 
         # Log this generation
         training_log.append({
@@ -1564,6 +1487,7 @@ def train_game(screen, game_surface, font, font_large, model_name, settings=None
             'gen_best_raw': gen_best_raw,
             'winner_min': winner_min_run,
             'winner_max': winner_max_run,
+            'capped_runs': capped_runs,
         })
 
         # Update live graph
@@ -1572,10 +1496,11 @@ def train_game(screen, game_surface, font, font_large, model_name, settings=None
         # Clear line if headless (run progress uses \r), then print gen summary
         if headless:
             print("\r" + " " * 80 + "\r", end="")  # Clear the run progress line
-        print(f"Gen {generation} | Pipes: {gen_best_pipes} (best: {best_pipes_ever}) | Raw: {gen_best_raw:.0f} (best: {best_raw_ever:.0f}) | {fitness_label}: {gen_best_fitness:.0f} (best: {best_fitness_ever:.0f}) | Mean: {mean_fitness:.0f} | σ: {sigma:.0f}")
+        print(f"Gen {generation} | Pipes: {gen_best_pipes} (best: {best_pipes_ever}) | Raw: {gen_best_raw:.0f} (best: {best_raw_ever:.0f}) | {fitness_label}: {gen_best_fitness:.0f} (best: {best_fitness_ever:.0f}) | Mean: {mean_fitness:.0f} | σ: {sigma:.0f}" + (f" | {capped_runs} runs hit the {max_pipes}-pipe cap" if capped_runs else ""))
 
         # Evolve population and re-stack tensors for batch inference
-        population.evolve()
+        if population.evolve():
+            save_model(bird_from_weights(population.best_ever_weights), autosave_name, settings)
 
         population.stack_tensors(repeats=runs_per_bird)
         generation += 1
@@ -1622,15 +1547,6 @@ def make_pipe(x, gap_run, run_of_slot):
     }
 
 
-def getRandomPipe():
-    """Returns a randomly generated pipe."""
-    gapY = random.randrange(GAP_Y_MIN, GAP_Y_MAX)
-    return [
-        {'x': PIPE_SPAWN_X, 'y': gapY - PIPE_HEIGHT},
-        {'x': PIPE_SPAWN_X, 'y': gapY + PIPEGAPSIZE},
-    ]
-
-
 def classify_deaths(yd, slots, pipes, ground_limit, player_left, player_right):
     """Crash kind for the slots that died this frame, from their final y."""
     kind = np.full(yd.shape[0], CRASH_STOPPED, dtype=np.int8)
@@ -1644,8 +1560,10 @@ def classify_deaths(yd, slots, pipes, ground_limit, player_left, player_right):
     return kind
 
 
-def simulate_generation(net, num_birds, runs_per_bird, gap_seed, stop_at_first_death, on_frame=None):
-    """Fly every instance in `net` until all are dead; return per-instance results.
+def simulate_generation(net, num_birds, runs_per_bird, gap_seed, stop_at_first_death,
+                        max_pipes, looks_ahead, on_frame=None):
+    """Fly every instance in `net` until it dies or clears `max_pipes`; return
+    per-instance results.
 
     Instance index is bird_idx * runs_per_bird + run_idx. Runs differ only in
     their gap heights - the pipes advance identically in all of them - so one
@@ -1664,17 +1582,15 @@ def simulate_generation(net, num_birds, runs_per_bird, gap_seed, stop_at_first_d
     flap_strength = FLAP_STRENGTH
     pipe_speed = PIPE_SPEED
     pipe_dist = abs(PIPE_SPEED)
-    pipe_mid_offset = PIPE_WIDTH / 2
     # bird_y + PLAYER_HEIGHT >= BASEY - 1, rearranged onto bird_y
     ground_limit = BASEY - 1 - PLAYER_HEIGHT
 
     # Birds never move horizontally, so every horizontal test (pipe overlap,
     # scoring) is the same question for all of them - keep it scalar.
     margin = COLLISION_MARGIN
-    bird_x = SCREENWIDTH * 0.2
+    bird_x = BIRD_X
     player_left = bird_x + margin
     player_right = bird_x + PLAYER_WIDTH - margin
-    player_mid = bird_x + PLAYER_WIDTH / 2
 
     dtype = net.dtype
     num_instances = net.n
@@ -1726,22 +1642,11 @@ def simulate_generation(net, num_birds, runs_per_bird, gap_seed, stop_at_first_d
         # Batched AI decisions - both pipes visible (5 inputs).
         # Horizontal distance is identical for every bird, so it stays a
         # scalar; the vertical ones land straight in reused buffers.
-        pipe1 = pipes[0]
-        dx1 = (pipe1['x'] + 20) - (bird_x + 12)
-        np.subtract(bird_y, pipe1['gap'], out=dy1)
-
-        # Second pipe (if exists, else extrapolate from first)
-        if len(pipes) > 1:
-            pipe2 = pipes[1]
-            dx2 = (pipe2['x'] + 20) - (bird_x + 12)
-            np.subtract(bird_y, pipe2['gap'], out=dy2)
-        else:
-            dx2 = dx1 + PIPE_SPACING
-            np.subtract(bird_y, pipe1['gap'], out=dy2)
-
-        # (bird_y + 12) - (gap_y - 50)
-        dy1 += 62.0
-        dy2 += 62.0
+        dx1, gap1, dx2, gap2 = pipe_view(pipes, bird_x, looks_ahead)
+        np.subtract(bird_y, gap1, out=dy1)
+        np.subtract(bird_y, gap2, out=dy2)
+        dy1 += DY_OFFSET
+        dy2 += DY_OFFSET
 
         should_flap = active_net.forward(dx1, dy1, dx2, dy2, bird_vel)
         # Apply flaps (only for birds above y=0)
@@ -1769,11 +1674,8 @@ def simulate_generation(net, num_birds, runs_per_bird, gap_seed, stop_at_first_d
 
         # Scoring: all birds share an x, so clearing a pipe is one global
         # event rather than a per-bird test.
-        for pipe in pipes:
-            pipe_mid = pipe['x'] + pipe_mid_offset
-            if pipe_mid <= player_mid < pipe_mid + 4:
-                score += 1
-                break
+        if cleared_pipe(pipes, bird_x):
+            score += 1
 
         # Ground/ceiling collision (single numpy operation for all birds)
         np.greater_equal(bird_y, ground_limit, out=dead)
@@ -1797,6 +1699,8 @@ def simulate_generation(net, num_birds, runs_per_bird, gap_seed, stop_at_first_d
                 dead |= scratch
 
         np.logical_and(dead, alive, out=scratch)
+        if score >= max_pipes:
+            np.copyto(scratch, alive)  # everyone still flying finishes here
         if scratch.any():
             if stop_at_first_death:
                 # Every other run of a bird that just died is longer than the
@@ -1858,9 +1762,22 @@ def _init_sim_worker(player_w, player_h, pipe_w, pipe_h):
     PLAYER_WIDTH, PLAYER_HEIGHT, PIPE_WIDTH, PIPE_HEIGHT = player_w, player_h, pipe_w, pipe_h
 
 
-def _simulate_slice(layers, num_birds, runs_per_bird, gap_seed, stop_at_first_death):
+def _simulate_slice(layers, num_birds, runs_per_bird, gap_seed, stop_at_first_death, max_pipes, looks_ahead):
     """Pool task: simulate one slice of the population."""
-    return simulate_generation(BatchNet(layers), num_birds, runs_per_bird, gap_seed, stop_at_first_death)
+    return simulate_generation(BatchNet(layers), num_birds, runs_per_bird, gap_seed,
+                               stop_at_first_death, max_pipes, looks_ahead)
+
+
+def retest(weight_sets, looks_ahead):
+    """Mean pipes each set of weights clears over the same RETEST_RUNS fresh courses."""
+    hidden = [t.shape[0] for t in weight_sets[0][:-1]]
+    finalists = Population(bird_num=len(weight_sets), hidden_structure=hidden)
+    for bird, weights in zip(finalists.individuals, weight_sets):
+        bird.tensors = weights
+    finalists.stack_tensors(repeats=RETEST_RUNS)
+    result = simulate_generation(finalists.batch_net, len(weight_sets), RETEST_RUNS,
+                                 random.getrandbits(63), False, RETEST_MAX_PIPES, looks_ahead)
+    return result['scores'].reshape(len(weight_sets), RETEST_RUNS).mean(axis=1)
 
 
 def slice_layers(net, start, stop):
@@ -1878,37 +1795,15 @@ def showScore(surface, score):
         Xoffset += IMAGES['numbers'][digit].get_width()
 
 
-def checkCrash(player, upperPipes, lowerPipes):
-    """Returns True if player collides with base or pipes."""
-    # Ground/ceiling collision
-    if player['y'] + PLAYER_HEIGHT >= BASEY - 1 or player['y'] < 0:
-        return [True, True]
-
-    # Use pre-allocated Rect objects (updated in place)
-    margin = COLLISION_MARGIN
-    _player_rect.x = player['x'] + margin
-    _player_rect.y = player['y'] + margin
-
-    for i, (uPipe, lPipe) in enumerate(zip(upperPipes, lowerPipes)):
-        if i >= len(_pipe_rects):
-            break
-        uRect, lRect = _pipe_rects[i]
-        uRect.x, uRect.y = uPipe['x'], uPipe['y']
-        lRect.x, lRect.y = lPipe['x'], lPipe['y']
-
-        if _player_rect.colliderect(uRect) or _player_rect.colliderect(lRect):
-            return [True, False]
-
-    return [False, False]
-
-
 def classify_gap(gap_y):
-    """Classify gap as LOW/MID/HIGH based on Y position."""
-    if gap_y > 300:
-        return 'LOW'
-    elif gap_y < 200:
+    """Classify a gap (its lower pipe's y) as LOW/MID/HIGH, a third of the range each."""
+    third = (GAP_Y_MAX - GAP_Y_MIN) / 3
+    highest = GAP_Y_MIN + PIPEGAPSIZE
+    if gap_y < highest + third:
         return 'HIGH'
-    return 'MID'
+    elif gap_y < highest + 2 * third:
+        return 'MID'
+    return 'LOW'
 
 
 def calc_difficulty(gap_history):
@@ -1980,16 +1875,6 @@ def write_best_bird_diagnostic(runs, generation, log_file,
     log_file.flush()
 
 
-def getHitmask(image):
-    """Returns a hitmask using an image's alpha."""
-    mask = []
-    for x in range(image.get_width()):
-        mask.append([])
-        for y in range(image.get_height()):
-            mask[x].append(bool(image.get_at((x, y))[3]))
-    return mask
-
-
 def main():
     pygame.init()
 
@@ -2009,17 +1894,10 @@ def main():
 
     # Cache image dimensions for performance
     global PLAYER_WIDTH, PLAYER_HEIGHT, PIPE_WIDTH, PIPE_HEIGHT
-    global _player_rect, _pipe_rects
     PLAYER_WIDTH = IMAGES['player'][0].get_width()
     PLAYER_HEIGHT = IMAGES['player'][0].get_height()
     PIPE_WIDTH = IMAGES['pipe'][0].get_width()
     PIPE_HEIGHT = IMAGES['pipe'][0].get_height()
-
-    # Pre-allocate Rect objects for collision detection
-    margin = COLLISION_MARGIN
-    _player_rect = pygame.Rect(0, 0, PLAYER_WIDTH - margin * 2, PLAYER_HEIGHT - margin * 2)
-    _pipe_rects = [(pygame.Rect(0, 0, PIPE_WIDTH, PIPE_HEIGHT),
-                    pygame.Rect(0, 0, PIPE_WIDTH, PIPE_HEIGHT)) for _ in range(4)]
 
     # Game state machine
     state = STATE_MENU

@@ -147,13 +147,25 @@ class Population:
             child.mutate(mutation_strength=self.mutation_rate * scale, mutation_rate=0.1)
         return unfit
 
-    def evolve(self):
-        """Advances to next generation, inserting children into population."""
-        self.sort()
+    def rank(self, fitness):
+        """Credit fitness[i] to individuals[i], then sort best first.
 
+        Returns the order applied, so callers can line their own per-bird
+        arrays up with the ranking.
+        """
+        for bird, value in zip(self.individuals, fitness):
+            bird.distance = value
+        order = np.argsort(-np.asarray(fitness), kind='stable')
+        self.individuals = [self.individuals[i] for i in order]
+        return order
+
+    def evolve(self):
+        """Advances to next generation, inserting children into population.
+        Call rank() first."""
         # Track best-ever bird
         current_best = self.individuals[0]
-        if current_best.distance > self.best_ever_distance:
+        is_new_best = current_best.distance > self.best_ever_distance
+        if is_new_best:
             self.best_ever_distance = current_best.distance
             self.best_ever_weights = [t.copy() for t in current_best.tensors]
             print(f"New best ever! Distance: {self.best_ever_distance}")
@@ -163,10 +175,12 @@ class Population:
 
         self.individuals = parents + children
 
-        # Elitism: inject best-ever into slot 0 (unmutated)
-        if self.best_ever_weights is not None:
+        # Elitism: parents carry over unmutated, so a new best is already in
+        # slot 0. Otherwise the best-ever takes the last child's slot, leaving
+        # this generation's best alone.
+        if not is_new_best and self.best_ever_weights is not None:
             for i, tensor in enumerate(self.best_ever_weights):
-                self.individuals[0].tensors[i] = tensor.copy()
+                self.individuals[-1].tensors[i] = tensor.copy()
 
         fitness_list = [x.distance for x in self.individuals]
         std_fitness = np.std(fitness_list)
@@ -177,10 +191,7 @@ class Population:
         for x in self.individuals:
             x.flush_distance()
 
-    def sort(self):
-        distances = np.array([ind.distance for ind in self.individuals])
-        sorted_indices = np.argsort(-distances)  # Descending order
-        self.individuals = [self.individuals[i] for i in sorted_indices]
+        return is_new_best
 
     def stack_tensors(self, repeats=1):
         """Build this generation's BatchNet. Call once after evolve().
